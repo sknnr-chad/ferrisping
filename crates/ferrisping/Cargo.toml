@@ -42,7 +42,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
-resvg = { version = "0.49.0", default-features = false }
+resvg = { version = "0.50.0", default-features = false }
 
 [build-dependencies]
 winresource = "0.1.34"
