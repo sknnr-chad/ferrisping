@@ -1,6 +1,6 @@
 import { defineConfig } from "cf/config";
 
-// A Worker with static assets and no code of its own: it serves public/ (named in wrangler.config.ts).
+// A Worker with static assets and no code of its own: it serves public/ (named by the dev and deploy scripts in package.json, since this file has no key for it).
 // The account comes from CLOUDFLARE_ACCOUNT_ID.
 export default defineConfig({
   worker: {
