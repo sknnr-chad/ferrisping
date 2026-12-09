@@ -32,10 +32,11 @@ Deploys use Cloudflare's [cf CLI](https://developers.cloudflare.com/cf/). Set `C
 that holds the ferrisping.com zone, check what would be uploaded, then deploy:
 
 ```
-npx cf deploy --dry-run
-npx cf deploy
+npm run deploy -- --dry-run
+npm run deploy
 ```
 
-`cloudflare.config.ts` attaches the Worker to ferrisping.com as a custom domain and turns off its workers.dev
+`npm run deploy` runs `cf deploy public`: the folder is named on the command line because `cloudflare.config.ts` has
+no setting for an assets directory. `cloudflare.config.ts` attaches the Worker to ferrisping.com as a custom domain and turns off its workers.dev
 address. www.ferrisping.com isn't part of the Worker: it's a proxied `AAAA 100::` record with a redirect rule in the
 zone that sends visitors to https://ferrisping.com.
