@@ -1,0 +1,56 @@
+# Dependabot: Chad's standard setup (2026-12-09).
+# Monthly, at most one PR each for runtime deps, dev tooling and Actions
+# (minor + patch only). Major versions arrive one at a time. Security fixes
+# arrive as soon as they exist, grouped into one PR. Version updates wait
+# 7 days after a release (14 for majors); security updates do not wait.
+
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: "/site"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+      runtime:
+        applies-to: version-updates
+        dependency-type: production
+        update-types: [minor, patch]
+      tooling:
+        applies-to: version-updates
+        dependency-type: development
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+      rust:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
