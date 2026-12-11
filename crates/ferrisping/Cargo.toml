@@ -41,7 +41,7 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
 resvg = { version = "0.50.0", default-features = false }
 
 [build-dependencies]
