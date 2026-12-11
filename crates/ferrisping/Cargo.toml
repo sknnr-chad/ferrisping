@@ -11,7 +11,7 @@ publish = false
 # eframe without "default_fonts": FerrisPing draws with Windows' own fonts (see theme.rs),
 # and two of egui's bundled fonts have licenses that aren't OSI-approved, which code signing
 # from SignPath Foundation doesn't allow.
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "links",
@@ -21,8 +21,8 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
-egui_extras = "0.37.0"
-egui_plot = "0.38.0"
+egui_extras = "0.38.0"
+egui_plot = "0.39.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 jiff = "0.2.38"
 ferrisping-core = { version = "0.4.1", path = "../ferrisping-core" }
@@ -41,7 +41,7 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.37.0", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.38.0", features = ["eframe", "wgpu"] }
 resvg = { version = "0.50.0", default-features = false }
 
 [build-dependencies]

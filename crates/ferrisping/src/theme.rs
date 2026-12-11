@@ -260,7 +260,7 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     v.faint_bg_color = p.raised;
     v.extreme_bg_color = p.surface;
     v.text_edit_bg_color = Some(p.page);
-    v.code_bg_color = p.raised;
+    v.code.bg_color = p.raised;
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.critical;
@@ -269,7 +269,10 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
     v.text_cursor.stroke = Stroke::new(2.0, p.accent);
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.indent_has_left_vline = false;
-    v.striped = false;
+    v.grid.striped = false;
+    v.table.striped = false;
+    // 0.38 spaces table cells by this margin instead of by item_spacing (8 x 6), so match it.
+    v.table.cell_margin = Margin::symmetric(4, 3);
 
     let widgets = &mut v.widgets;
     widgets.noninteractive.bg_fill = p.surface;

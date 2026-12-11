@@ -922,7 +922,7 @@ impl FerrisPingApp {
         let exit = shot.exit;
         let close_ctx = ctx.clone();
         ctx.request_screenshot(move |image| {
-            let [width, height] = image.size;
+            let [width, height] = image.resolution();
             if let Err(error) = image::save_buffer(
                 &path,
                 image.as_raw(),
