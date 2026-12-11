@@ -24,7 +24,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
 egui_extras = "0.38.0"
 egui_plot = "0.39.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-jiff = "0.2.38"
+jiff = "1.0.3"
 ferrisping-core = { version = "0.4.1", path = "../ferrisping-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 
