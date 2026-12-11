@@ -40,6 +40,13 @@ updates:
       security:
         applies-to: security-updates
         patterns: ["*"]
+      # The egui crates are released together and only work at matching versions (egui 0.38
+      # goes with eframe 0.38 and egui_plot 0.39), and a 0.x bump counts as a major. So they
+      # get their own group, majors included. It's listed before "rust" because a dependency
+      # goes into the first group it matches.
+      egui:
+        applies-to: version-updates
+        patterns: ["egui*", "eframe"]
       rust:
         applies-to: version-updates
         patterns: ["*"]
