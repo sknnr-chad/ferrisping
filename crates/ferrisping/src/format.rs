@@ -67,9 +67,16 @@ impl Clock {
         }
     }
 
-    fn zoned(&self, t: f64) -> jiff::Zoned {
+    #[cfg(test)]
+    fn in_zone(name: &str) -> Self {
+        Self {
+            tz: TimeZone::get(name).expect("time zone database"),
+        }
+    }
+
+    fn zoned(&self, t: f64) -> jiff::ZonedDateTime {
         let ts = Timestamp::from_microsecond((t * 1e6) as i64).unwrap_or(Timestamp::UNIX_EPOCH);
-        ts.to_zoned(self.tz.clone())
+        ts.to_zoned_datetime(self.tz.clone())
     }
 
     /// Seconds to add to a UNIX time to get local wall-clock seconds (for aligning grid lines).
@@ -134,5 +141,46 @@ mod tests {
         assert_eq!(percent(0.0), "0%");
         assert_eq!(percent(0.33), "0.3%");
         assert_eq!(percent(100.0), "100%");
+    }
+
+    #[test]
+    fn local_times_follow_the_time_zone() {
+        // 2023-11-14 22:13:20 UTC, standard time in Denver (UTC-7).
+        let denver = Clock::in_zone("America/Denver");
+        let t = 1_700_000_000.0;
+        assert_eq!(denver.time(t), "3:13:20 PM");
+        assert_eq!(denver.time_short(t), "3:13 PM");
+        assert_eq!(denver.day(t), "Tue 14");
+        assert_eq!(denver.utc_offset_secs(t), -25_200.0);
+        // The same instant in Tokyo (UTC+9) is already the next morning.
+        let tokyo = Clock::in_zone("Asia/Tokyo");
+        assert_eq!(tokyo.time(t), "7:13:20 AM");
+        assert_eq!(tokyo.day(t), "Wed 15");
+        assert_eq!(tokyo.utc_offset_secs(t), 32_400.0);
+    }
+
+    #[test]
+    fn local_times_cross_a_daylight_saving_change() {
+        // Clocks in Denver jumped from 1:59:59 AM to 3:00:00 AM at 09:00 UTC on 2024-03-10.
+        let denver = Clock::in_zone("America/Denver");
+        let spring = 1_710_061_200.0;
+        assert_eq!(denver.time(spring - 1.0), "1:59:59 AM");
+        assert_eq!(denver.utc_offset_secs(spring - 1.0), -25_200.0);
+        assert_eq!(denver.time(spring), "3:00:00 AM");
+        assert_eq!(denver.utc_offset_secs(spring), -21_600.0);
+        // And back: at 08:00 UTC on 2024-11-03 it went from 1:59:59 AM MDT to 1:00:00 AM MST.
+        let autumn = 1_730_620_800.0;
+        assert_eq!(denver.time(autumn - 1.0), "1:59:59 AM");
+        assert_eq!(denver.utc_offset_secs(autumn - 1.0), -21_600.0);
+        assert_eq!(denver.time(autumn), "1:00:00 AM");
+        assert_eq!(denver.utc_offset_secs(autumn), -25_200.0);
+    }
+
+    #[test]
+    fn midnight_and_noon_read_as_twelve() {
+        let utc = Clock::in_zone("UTC");
+        assert_eq!(utc.time(0.0), "12:00:00 AM");
+        assert_eq!(utc.time(12.0 * 3600.0), "12:00:00 PM");
+        assert_eq!(utc.time_short(13.0 * 3600.0 + 5.0 * 60.0), "1:05 PM");
     }
 }
