@@ -11,7 +11,7 @@ publish = false
 # eframe without "default_fonts": FerrisPing draws with Windows' own fonts (see theme.rs),
 # and two of egui's bundled fonts have licenses that aren't OSI-approved, which code signing
 # from SignPath Foundation doesn't allow.
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "links",
