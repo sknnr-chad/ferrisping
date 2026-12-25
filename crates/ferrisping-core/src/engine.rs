@@ -1,7 +1,7 @@
 //! Schedules probes for every host and keeps the shared state the UI reads.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -162,6 +162,30 @@ impl Host {
     pub fn address(&self) -> String {
         self.addr
             .map_or_else(|| self.spec.host.clone(), |addr| addr.to_string())
+    }
+
+    /// Down, and never seen up: an unused address in a subnet, say, rather than a host
+    /// that stopped answering.
+    pub fn never_answered(&self) -> bool {
+        self.status == HostStatus::Down && !self.was_up
+    }
+
+    /// For UI tests: the host answered until `at`, and is down since.
+    #[doc(hidden)]
+    pub fn go_down_for_test(&mut self, at: f64) {
+        self.was_up = true;
+        self.status = HostStatus::Down;
+        self.status_since = at;
+    }
+
+    /// Stop waiting for probes still out, whose results won't come: the host is off the
+    /// list. The up/down logic takes results in the order sent, so it would wait for
+    /// them forever once the host is back.
+    fn drop_unfinished(&mut self) {
+        let from = self.next_to_process.max(self.history.first_seq());
+        let dropped = self.history.drop_from(from);
+        self.next_to_process = from + dropped;
+        self.watch.renumber(dropped);
     }
 
     /// Update up/down state with one finished sample, returning an event on a change.
@@ -629,6 +653,34 @@ async fn calibrate(shared: Arc<Shared>) {
     }
 }
 
+/// Hosts taken off the list together, for [`Monitor::restore`] to put back as they were.
+#[derive(Debug)]
+pub struct Removed {
+    /// In the order they were listed.
+    hosts: Vec<RemovedHost>,
+    /// The events that went with them.
+    events: Vec<Event>,
+}
+
+#[derive(Debug)]
+struct RemovedHost {
+    /// Its place in the list, before any host was removed.
+    place: usize,
+    host: Host,
+    /// It was being probed. Only a host made for a test isn't.
+    probed: bool,
+}
+
+impl Removed {
+    pub fn len(&self) -> usize {
+        self.hosts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
+    }
+}
+
 /// Runs the probes and owns the state the UI displays.
 pub struct Monitor {
     shared: Arc<Shared>,
@@ -776,14 +828,19 @@ impl Monitor {
     pub fn add(&self, spec: TargetSpec) -> HostId {
         let id = HostId(self.next_id.fetch_add(1, Ordering::Relaxed));
         self.shared.write().hosts.push(Host::new(id, spec.clone(), now_secs()));
+        self.probe(id, spec, None);
+        self.shared.notify();
+        id
+    }
+
+    /// Start probing a listed host, at `addr` if its address is known already.
+    fn probe(&self, id: HostId, spec: TargetSpec, addr: Option<IpAddr>) {
         let runtime = self.runtime.as_ref().expect("monitor is running");
-        let task = runtime.spawn(run_host(self.shared.clone(), id, spec));
+        let task = runtime.spawn(run_host(self.shared.clone(), id, spec, addr));
         self.tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, task);
-        self.shared.notify();
-        id
     }
 
     pub fn remove(&self, id: HostId) {
@@ -791,6 +848,84 @@ impl Monitor {
             task.abort();
         }
         self.shared.write().hosts.retain(|h| h.id != id);
+        self.shared.notify();
+    }
+
+    /// Remove several hosts at once, in a way [`Monitor::restore`] can undo. The events
+    /// of those that [never answered](Host::never_answered) go too: they only say that
+    /// no one is there. What the others did stays logged, as when a host is removed alone.
+    pub fn remove_all(&self, ids: &[HostId]) -> Removed {
+        let ids: HashSet<HostId> = ids.iter().copied().collect();
+        let mut probed = HashSet::new();
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        for &id in &ids {
+            if let Some(task) = tasks.remove(&id) {
+                task.abort();
+                probed.insert(id);
+            }
+        }
+        drop(tasks);
+
+        let mut state = self.shared.write();
+        let listed = state.hosts.iter().enumerate();
+        let places: Vec<usize> = listed.filter(|(_, h)| ids.contains(&h.id)).map(|(i, _)| i).collect();
+        let gone = state.hosts.extract_if(.., |h| ids.contains(&h.id));
+        let hosts: Vec<RemovedHost> = places
+            .into_iter()
+            .zip(gone)
+            .map(|(place, mut host)| {
+                host.drop_unfinished();
+                RemovedHost {
+                    place,
+                    probed: probed.contains(&host.id),
+                    host,
+                }
+            })
+            .collect();
+        let silent: HashSet<HostId> = (hosts.iter().map(|r| &r.host))
+            .filter(|h| h.never_answered())
+            .map(|h| h.id)
+            .collect();
+        let events = state.events.extract_if(.., |e| silent.contains(&e.host)).collect();
+        drop(state);
+        self.shared.notify();
+        Removed { hosts, events }
+    }
+
+    /// Put hosts back where they were, with their graphs, alerts and events, and go on
+    /// probing them. One that was added again in the meantime stays as it is now.
+    pub fn restore(&self, removed: Removed) {
+        let mut probe = Vec::new();
+        let mut state = self.shared.write();
+        for RemovedHost {
+            place,
+            mut host,
+            probed,
+        } in removed.hosts
+        {
+            if state.hosts.iter().any(|h| h.spec.same_host(&host.spec)) {
+                continue;
+            }
+            // Lookups may have been turned off since: see `update_settings`.
+            if !state.settings.network_lookups {
+                host.exit = None;
+            }
+            host.version += 1;
+            if probed {
+                probe.push((host.id, host.spec.clone(), host.addr));
+            }
+            let place = place.min(state.hosts.len());
+            state.hosts.insert(place, host);
+        }
+        for event in removed.events {
+            if state.host(event.host).is_some() {
+                state.push_event(event);
+            }
+        }
+        drop(state);
+        for (id, spec, addr) in probe {
+            self.probe(id, spec, addr);
+        }
         self.shared.notify();
     }
 
@@ -861,24 +996,29 @@ impl Drop for Monitor {
     }
 }
 
-async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec) {
+/// Probe a host until it's removed. Its address is looked up first, unless it's `known`
+/// from before the host was removed and put back.
+async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Option<IpAddr>) {
     let mut settings = shared.settings_tx.subscribe();
 
-    let addr = loop {
-        match resolve(&spec).await {
-            Ok(addr) => {
-                if !shared.resolved(id, addr) {
-                    return;
+    let addr = match known {
+        Some(addr) => addr,
+        None => loop {
+            match resolve(&spec).await {
+                Ok(addr) => {
+                    if !shared.resolved(id, addr) {
+                        return;
+                    }
+                    break addr;
                 }
-                break addr;
-            }
-            Err(error) => {
-                if !shared.resolve_failed(id, error) {
-                    return;
+                Err(error) => {
+                    if !shared.resolve_failed(id, error) {
+                        return;
+                    }
+                    tokio::time::sleep(RESOLVE_RETRY).await;
                 }
-                tokio::time::sleep(RESOLVE_RETRY).await;
             }
-        }
+        },
     };
     // Follow which network the traffic leaves through, for as long as this host is probed.
     let _exit_watch = AbortOnDrop(tokio::spawn(exit::watch(shared.clone(), id, addr)));
@@ -1398,6 +1538,156 @@ mod tests {
             shared.finish_probe(id, seq, reply(status), 3);
         }
         assert!(shared.state.read().unwrap().events.is_empty());
+    }
+
+    /// A monitor with these hosts, none of them probed.
+    fn monitor_with(hosts: &[&str]) -> (Monitor, Vec<HostId>) {
+        let monitor = Monitor::new(ProbeSettings::default());
+        let ids = hosts
+            .iter()
+            .map(|h| monitor.add_for_test(TargetSpec::new(*h)))
+            .collect();
+        (monitor, ids)
+    }
+
+    fn listed(monitor: &Monitor) -> Vec<String> {
+        monitor.read().hosts.iter().map(|h| h.spec.host.clone()).collect()
+    }
+
+    #[test]
+    fn only_a_host_that_never_replied_never_answered() {
+        let (monitor, ids) = monitor_with(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        let never_answered = || -> Vec<bool> { monitor.read().hosts.iter().map(Host::never_answered).collect() };
+        probe_all(&monitor.shared, ids[0], 0.0, [EchoStatus::TimedOut; 2]);
+        assert_eq!(never_answered(), [false; 3], "not until it counts as down");
+        probe_all(&monitor.shared, ids[0], 2.0, [EchoStatus::TimedOut]);
+        probe_all(&monitor.shared, ids[1], 0.0, [EchoStatus::Reply]);
+        probe_all(&monitor.shared, ids[1], 1.0, [EchoStatus::TimedOut; 3]);
+        assert_eq!(monitor.read().hosts[1].status, HostStatus::Down);
+        assert_eq!(never_answered(), [true, false, false]);
+
+        // Clearing the graphs doesn't make a host that went down one that never answered.
+        monitor.clear_history();
+        assert_eq!(never_answered(), [true, false, false]);
+        probe_all(&monitor.shared, ids[0], 9.0, [EchoStatus::Reply]);
+        assert_eq!(never_answered(), [false; 3]);
+    }
+
+    #[test]
+    fn hosts_removed_together_come_back_as_they_were() {
+        let (monitor, ids) = monitor_with(&["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]);
+        let shared = &monitor.shared;
+        monitor.set_label(ids[1], Some("Printer".into()));
+        monitor.set_host_alerts(ids[1], HostAlerts::Off);
+        for &id in &ids[1..3] {
+            probe_all(shared, id, 0.0, [EchoStatus::Reply; 3]);
+        }
+        probe_all(shared, ids[0], 0.0, [EchoStatus::TimedOut; 3]);
+        probe_all(shared, ids[2], 3.0, [EchoStatus::TimedOut; 3]);
+        let before = logged(shared);
+        assert_eq!(before.len(), 2);
+
+        let removed = monitor.remove_all(&[ids[2], ids[0], ids[1]]);
+        assert_eq!(removed.len(), 3);
+        assert_eq!(listed(&monitor), ["10.0.0.4"]);
+        assert_eq!(
+            logged(shared),
+            [(3.0, EventKind::Down)],
+            "only the event of the host that never answered goes"
+        );
+        // Another host is added before they're back.
+        monitor.add_for_test(TargetSpec::new("10.0.0.9"));
+
+        monitor.restore(removed);
+        assert_eq!(
+            listed(&monitor),
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.9"]
+        );
+        assert_eq!(logged(shared), before);
+        let state = monitor.read();
+        let ids_now: Vec<HostId> = state.hosts[..4].iter().map(|h| h.id).collect();
+        assert_eq!(ids_now, ids);
+        assert_eq!(
+            (state.hosts[1].name(), state.hosts[1].alerts),
+            ("Printer", HostAlerts::Off)
+        );
+        assert_eq!(
+            (state.hosts[1].status, state.hosts[1].history.len()),
+            (HostStatus::Up, 3)
+        );
+        assert_eq!(
+            (state.hosts[2].status, state.hosts[2].history.len()),
+            (HostStatus::Down, 6)
+        );
+        assert!(!state.hosts[2].never_answered(), "it did answer, before it was removed");
+    }
+
+    #[test]
+    fn probes_out_when_a_host_is_removed_dont_hold_it_up_once_its_back() {
+        let (monitor, ids) = monitor_with(&["10.0.0.1"]);
+        let (shared, id) = (&monitor.shared, ids[0]);
+        probe_all(shared, id, 0.0, [EchoStatus::Reply; 2]);
+        let out: Vec<u64> = (2..4).map(|t| shared.begin_probe(id, f64::from(t)).unwrap()).collect();
+        let removed = monitor.remove_all(&ids);
+        // One finishes while the host is gone, and the other just after it's back.
+        shared.finish_probe(id, out[0], reply(EchoStatus::TimedOut), 3);
+        monitor.restore(removed);
+        shared.finish_probe(id, out[1], reply(EchoStatus::TimedOut), 3);
+        assert_eq!(monitor.read().hosts[0].history.len(), 2, "neither counts");
+
+        // An outage from here on is noticed, and so is its end.
+        probe_all(shared, id, 10.0, [EchoStatus::TimedOut; 3]);
+        assert_eq!(monitor.read().hosts[0].status, HostStatus::Down);
+        probe_all(shared, id, 13.0, [EchoStatus::Reply]);
+        assert_eq!(
+            logged(shared),
+            [(10.0, EventKind::Down), (13.0, EventKind::Up { outage_secs: 3.0 })]
+        );
+    }
+
+    #[test]
+    fn a_host_added_again_meanwhile_is_not_listed_twice() {
+        let (monitor, ids) = monitor_with(&["10.0.0.1", "10.0.0.2"]);
+        probe_all(&monitor.shared, ids[0], 0.0, [EchoStatus::TimedOut; 3]);
+        let removed = monitor.remove_all(&ids);
+        let again = monitor.add_for_test(TargetSpec::new("10.0.0.1"));
+        monitor.restore(removed);
+        assert_eq!(listed(&monitor), ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(monitor.read().hosts[0].id, again);
+        assert!(logged(&monitor.shared).is_empty(), "nor are the old one's events");
+    }
+
+    #[test]
+    fn a_host_put_back_is_probed_again() {
+        let monitor = Monitor::new(ProbeSettings {
+            interval: Duration::from_millis(100),
+            network_lookups: false,
+            ..ProbeSettings::default()
+        });
+        let id = monitor.add(TargetSpec::new("127.0.0.1"));
+        let replies = |at_least: usize| {
+            for _ in 0..200 {
+                let state = monitor.read();
+                let host = state.host(id).expect("the host is listed");
+                if host.status == HostStatus::Up && host.history.len() >= at_least {
+                    return;
+                }
+                drop(state);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("no reply from loopback");
+        };
+        replies(1);
+        let removed = monitor.remove_all(&[id]);
+        let kept = removed.hosts[0].host.history.len();
+        std::thread::sleep(Duration::from_millis(300));
+        monitor.restore(removed);
+        assert_eq!(
+            monitor.read().hosts[0].status,
+            HostStatus::Up,
+            "it goes on where it was"
+        );
+        replies(kept + 3);
     }
 
     #[test]

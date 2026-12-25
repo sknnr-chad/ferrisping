@@ -295,6 +295,235 @@ fn hosts_removed_or_added_before_can_be_added_again() {
     assert!(saved_by(&mut harness).recent_hosts.is_empty());
 }
 
+/// Adds the first `count` addresses of a made-up subnet, none of them probed, after a
+/// server in another one. Every fourth address answers, and so did the server until a
+/// minute ago; the rest never have. All that are down are logged in the events.
+fn swept_subnet(harness: &Harness<'_, FerrisPingApp>, count: u8) {
+    let monitor = &harness.state().monitor;
+    monitor.add_for_test(parse_targets("198.51.100.10 Server").remove(0));
+    for i in 1..=count {
+        monitor.add_for_test(TargetSpec::new(format!("192.0.2.{i}")));
+    }
+    let now = now_secs();
+    monitor.edit_for_test(|state| {
+        for (i, host) in state.hosts.iter_mut().enumerate() {
+            host.addr = host.spec.host.parse().ok();
+            let answers = i % 4 == 1;
+            let went_down = now - if i == 0 { 60.0 } else { 15.0 };
+            let jitter = Jitter::new(i as u64 + 1, 1.0 + (i % 7) as f32, 0.4);
+            make_up_samples(host, now, if i == 0 { 240 } else { 15 }, jitter, |t| {
+                !answers && t >= went_down
+            });
+            if answers {
+                (host.status, host.status_since) = (HostStatus::Up, now - 15.0);
+                continue;
+            }
+            if i == 0 {
+                host.go_down_for_test(went_down);
+            } else {
+                (host.status, host.status_since) = (HostStatus::Down, went_down);
+            }
+            state.events.push(Event {
+                at: went_down,
+                host: host.id,
+                host_name: host.name().to_string(),
+                host_address: host.address(),
+                kind: EventKind::Down,
+            });
+        }
+    });
+}
+
+/// The hosts that sent the events in the log, oldest first.
+fn logged_hosts(harness: &Harness<'_, FerrisPingApp>) -> Vec<String> {
+    let state = harness.state().monitor.read();
+    state.events.iter().map(|e| e.host_name.clone()).collect()
+}
+
+#[test]
+fn hosts_that_never_answered_go_with_one_click_and_come_back_with_undo() {
+    let mut harness = app("");
+    swept_subnet(&harness, 12);
+    harness.run_steps(2);
+    let (before, logged) = (hosts(&harness), logged_hosts(&harness));
+    assert_eq!((before.len(), logged.len()), (13, 10));
+
+    harness.get_by_label("Remove 9 that never answered").click();
+    harness.run_steps(2);
+    // The server stays, down as it is: it did answer, and its outage stays logged.
+    assert_eq!(
+        hosts(&harness),
+        ["198.51.100.10", "192.0.2.1", "192.0.2.5", "192.0.2.9"]
+    );
+    assert_eq!(logged_hosts(&harness), ["Server"]);
+    assert!(harness.query_by_label_contains("never answered").is_none());
+    harness.get_by_label("Removed 9 hosts");
+    assert!(
+        harness.state().adding.recent.is_empty(),
+        "they don't fill the list of hosts added before"
+    );
+
+    harness.get_by_label("Undo").click();
+    harness.run_steps(2);
+    assert_eq!(hosts(&harness), before);
+    assert_eq!(logged_hosts(&harness), logged);
+    assert!(harness.query_by_label("Undo").is_none(), "once is enough");
+    harness.get_by_label("Remove 9 that never answered");
+}
+
+#[test]
+fn a_few_hosts_that_never_answered_are_offered_only_in_the_menu() {
+    let mut harness = app("");
+    open_more_options(&mut harness);
+    let item = |harness: &Harness<'_, FerrisPingApp>, label: &str| {
+        let node = harness.get_by_role_and_label(Role::Button, label);
+        !node.accesskit_node().is_disabled()
+    };
+    assert!(!item(&harness, "Remove hosts that never answered"));
+    assert!(!item(&harness, "Remove all hosts"), "there are none");
+
+    // The server, one that answers and two that never did.
+    swept_subnet(&harness, 3);
+    harness.run_steps(2);
+    assert!(item(&harness, "Remove all hosts"));
+    // Once, in the menu: the header has no button for two.
+    harness.get_by_label("Remove 2 that never answered").click();
+    harness.run_steps(2);
+    assert_eq!(hosts(&harness), ["198.51.100.10", "192.0.2.1"]);
+    harness.get_by_label("Removed 2 hosts");
+}
+
+#[test]
+fn a_whole_subnet_goes_from_a_hosts_menu_and_the_rest_stay() {
+    let mut harness = app("");
+    swept_subnet(&harness, 5);
+    harness.run_steps(2);
+    let before = hosts(&harness);
+
+    // The only host in its subnet has nothing to go with it.
+    let server = lane_name(&harness, "Server").center();
+    click_at(&harness, server, PointerButton::Secondary);
+    harness.run_steps(2);
+    harness.get_by_label("Remove");
+    assert!(harness.query_by_label_contains("Remove all").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+
+    let host = lane_name(&harness, "192.0.2.1").center();
+    click_at(&harness, host, PointerButton::Secondary);
+    harness.run_steps(2);
+    harness.get_by_label("Remove all 5 in 192.0.2.0/24").click();
+    harness.run_steps(2);
+    assert_eq!(hosts(&harness), ["198.51.100.10"]);
+
+    harness.get_by_label("Undo").click();
+    harness.run_steps(2);
+    assert_eq!(hosts(&harness), before);
+}
+
+#[test]
+fn removing_every_host_is_saved_and_so_is_undoing_it() {
+    let own = [("127.0.0.2 Loopback two".to_string(), HostChoice::Off)];
+    let saved = Saved {
+        host_alerts: BTreeMap::from(own.clone()),
+        ..saved_hosts(&["127.0.0.1", "127.0.0.2 Loopback two", "127.0.0.3"])
+    };
+    let mut harness = app_saved(Args::default(), window::SIZE, saved);
+    wait_for(&mut harness, "the addresses", addresses_known);
+    let host = lane_name(&harness, "127.0.0.1").center();
+    click_at(&harness, host, PointerButton::Secondary);
+    harness.run_steps(2);
+    harness.get_by_label("Trace route").click();
+    harness.run_steps(2);
+    assert!(harness.state().route.is_some());
+
+    open_more_options(&mut harness);
+    harness.get_by_label("Remove all hosts").click();
+    harness.run_steps(2);
+    assert!(hosts(&harness).is_empty());
+    assert!(harness.state().route.is_none(), "the route goes with its host");
+    harness.get_by_label("Nothing to watch yet");
+    assert!(saved_by(&mut harness).hosts.is_empty());
+
+    harness.get_by_label("Undo").click();
+    harness.run_steps(2);
+    let saved = saved_by(&mut harness);
+    assert_eq!(saved.hosts, ["127.0.0.1", "127.0.0.2 Loopback two", "127.0.0.3"]);
+    assert_eq!(saved.host_alerts, BTreeMap::from(own));
+}
+
+#[test]
+fn the_offer_to_undo_goes_after_a_while() {
+    let mut harness = app("");
+    swept_subnet(&harness, 12);
+    harness.run_steps(2);
+    harness.get_by_label("Remove 9 that never answered").click();
+    harness.run_steps(2);
+    harness.get_by_label("Undo");
+    let undo = harness.state_mut().undo.as_mut().expect("it can be undone");
+    undo.until = std::time::Instant::now();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Undo").is_none());
+    assert!(harness.query_by_label("Removed 9 hosts").is_none());
+    assert_eq!(hosts(&harness).len(), 4);
+}
+
+#[test]
+fn removing_many_hosts_fits_every_window_down_to_the_narrowest() {
+    for width in [window::SIZE.x, 960.0, 780.0, window::MIN_SIZE.x] {
+        for events in [true, false] {
+            let case = format!("{width} wide, events {events}");
+            let mut harness = app_sized(Args::default(), vec2(width, 600.0));
+            harness.state_mut().show_events = events;
+            swept_subnet(&harness, 200);
+            harness
+                .state()
+                .monitor
+                .edit_for_test(|state| state.probes_skipped_at = Some(now_secs()));
+            harness.run_steps(3);
+            if events {
+                lanes_text_apart(&harness, &case);
+            }
+            harness.get_by_label_contains("Remove 150 ").click();
+            harness.run_steps(2);
+
+            // The status bar has everything it can say at once, side by side.
+            let texts = ["Events", "Removed 150 hosts", "Undo", "Skipping probes", " timeout"];
+            let mut free_from = 0.0;
+            for text in texts {
+                let bottom = harness
+                    .query_all_by_label_contains(text)
+                    .map(|node| node.rect())
+                    .max_by(|a, b| a.top().total_cmp(&b.top()));
+                let rect = bottom.unwrap_or_else(|| panic!("{case}: no {text:?}"));
+                assert!(rect.top() > 600.0 - 34.0, "{case}: {text:?} at {rect:?}");
+                assert!(rect.left() >= free_from, "{case}: {text:?} at {rect:?} overlaps");
+                free_from = rect.right();
+            }
+            assert!(free_from <= width, "{case}: the last ends at {free_from}");
+        }
+    }
+}
+
+#[test]
+fn the_longest_options_menu_fits_the_smallest_window() {
+    let saved = Saved {
+        close_to_tray: true,
+        ..answered()
+    };
+    let mut harness = app_saved(Args::default(), window::MIN_SIZE, saved);
+    let tray = Tray::detached(&harness.ctx);
+    harness.state_mut().attach_tray(tray);
+    swept_subnet(&harness, 12);
+    harness.run_steps(2);
+    open_more_options(&mut harness);
+    harness.run_steps(2);
+    let quit = harness.get_by_label("Quit FerrisPing").rect();
+    assert!(quit.bottom() <= window::MIN_SIZE.y, "the last item is at {quit:?}");
+    let theme = harness.get_by_label("Theme").rect();
+    assert!(theme.top() >= 0.0, "the first is at {theme:?}");
+}
+
 #[test]
 fn dragging_a_graph_leaves_live_and_back_to_live_returns() {
     let mut harness = app("127.0.0.1, 127.0.0.2");
@@ -2240,6 +2469,41 @@ fn render_narrow_lanes() {
         .unwrap()
         .save(dir.join("lanes-narrowest-name-tooltip.png"))
         .unwrap();
+}
+
+/// Renders a subnet just swept, with the button that removes the hosts that never
+/// answered, then what's left with the offer to undo it, and both menus that remove
+/// hosts. Nothing is probed:
+/// `FERRISPING_RENDER_DIR=<dir> cargo test -p ferrisping -- --ignored render_removing`
+#[test]
+#[ignore = "writes images; run by hand"]
+fn render_removing() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRISPING_RENDER_DIR").expect("set FERRISPING_RENDER_DIR"));
+    for (theme, size) in [
+        (ThemeChoice::Dark, window::SIZE),
+        (ThemeChoice::Light, window::SIZE),
+        (ThemeChoice::Dark, window::MIN_SIZE),
+    ] {
+        let mut harness = screenshot_app(theme, 60, size);
+        swept_subnet(&harness, 200);
+        let save = |harness: &mut Harness<'_, FerrisPingApp>, what: &str| {
+            harness.run_steps(3);
+            let file = format!("removing-{}-{}-{what}.png", theme.label(), size.x);
+            harness.render().unwrap().save(dir.join(file)).unwrap();
+        };
+        save(&mut harness, "1-swept");
+        open_more_options(&mut harness);
+        save(&mut harness, "2-options");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        let host = lane_name(&harness, "192.0.2.1").center();
+        click_at(&harness, host, PointerButton::Secondary);
+        save(&mut harness, "3-host-menu");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        harness.get_by_label_contains("Remove 150 ").click();
+        save(&mut harness, "4-removed");
+    }
 }
 
 /// Adds `count` made-up hosts that are never probed. Waiting, they're loopback

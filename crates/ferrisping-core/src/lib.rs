@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use alerts::{Alert, AlertSettings, HostAlerts, Limits};
-pub use engine::{Event, EventKind, Host, HostId, HostStatus, Monitor, ProbeSettings, State, StateGuard};
+pub use engine::{Event, EventKind, Host, HostId, HostStatus, Monitor, ProbeSettings, Removed, State, StateGuard};
 pub use exit::{CHECK_EVERY as EXIT_CHECK_EVERY, DOWN_CHECK_EVERY as EXIT_DOWN_CHECK_EVERY, Exit, ExitChange};
 pub use history::{History, Outcome, Sample, WindowStats};
 pub use icmp::{EchoReply, EchoStatus, echo};

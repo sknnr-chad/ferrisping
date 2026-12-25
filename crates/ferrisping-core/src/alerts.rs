@@ -141,6 +141,11 @@ impl Watch {
         self.slow = Level::default();
     }
 
+    /// The history's samples moved up in number by `by`.
+    pub(crate) fn renumber(&mut self, by: u64) {
+        self.from_seq += by;
+    }
+
     /// Judge the last `limits.pings` pings up to `seq`, the one that just got its
     /// result. Every ping up to it has one, since results are taken in send order.
     pub(crate) fn judge(&mut self, history: &History, seq: u64, limits: Limits) -> Vec<EventKind> {
