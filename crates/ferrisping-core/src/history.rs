@@ -191,7 +191,7 @@ pub struct WindowStats {
 
 impl WindowStats {
     pub fn loss_pct(&self) -> Option<f32> {
-        (self.sent > 0).then(|| self.lost as f32 * 100.0 / self.sent as f32)
+        (self.sent > 0).then_some(self.lost as f32 * 100.0 / self.sent as f32)
     }
 }
 
