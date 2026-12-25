@@ -100,12 +100,12 @@ impl Hop {
     }
 
     pub fn avg_ms(&self) -> Option<f32> {
-        (self.received > 0).then(|| (self.sum_ms / self.received as f64) as f32)
+        (self.received > 0).then_some((self.sum_ms / self.received as f64) as f32)
     }
 
     /// Mean change between consecutive answers, as for hosts.
     pub fn jitter_ms(&self) -> Option<f32> {
-        (self.jitter_count > 0).then(|| (self.jitter_sum_ms / self.jitter_count as f64) as f32)
+        (self.jitter_count > 0).then_some((self.jitter_sum_ms / self.jitter_count as f64) as f32)
     }
 
     pub fn loss_pct(&self) -> Option<f32> {
