@@ -40,6 +40,10 @@ FerrisPing is new (version 0.4). It runs on Windows 10 and 11; macOS and Linux a
   label after an address (`10.0.0.5 Office edge`). A list pasted with a host on each line adds every host. The ⌄
   beside the box opens a bigger box, and the hosts you added or removed before, to add again with a click. In a
   narrow window the toolbar keeps just an **Add** button, which opens the same panel.
+- **Quick to clear out**: once several hosts have never answered, as after adding a subnet, a button above the lanes
+  removes them all. A host that answered before and is down now stays. Right-click a host to remove every host in
+  its /24, or choose **Remove all hosts** in More options (⋯). For 10 seconds afterwards, **Undo** in the status bar
+  puts them back with their graphs.
 - **No admin rights, no installer**: one .exe that pings with the same Windows ICMP API as `ping.exe` and
   `tracert.exe`.
 - **Jitter strips**: turn on **Show jitter under graphs**, in More options (⋯), for a strip under each graph with
