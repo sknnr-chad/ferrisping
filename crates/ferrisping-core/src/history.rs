@@ -58,14 +58,15 @@ impl History {
         self.next_seq() - 1
     }
 
-    /// Fill in a probe's outcome. Returns false if the sample was already trimmed or cleared.
+    /// Fill in a probe's outcome. Returns false if the sample was already trimmed,
+    /// cleared or dropped, or has an outcome.
     pub fn complete(&mut self, seq: u64, outcome: Outcome) -> bool {
         match self.index(seq).and_then(|i| self.samples.get_mut(i)) {
-            Some(sample) => {
+            Some(sample) if sample.outcome == Outcome::Pending => {
                 sample.outcome = outcome;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -110,6 +111,18 @@ impl History {
     pub fn clear(&mut self) {
         self.first_seq = self.next_seq();
         self.samples.clear();
+    }
+
+    /// Drop the samples from `seq` on, whose probes no one waits for any more. Their
+    /// numbers aren't given out again, so a probe still in flight can't fill in a
+    /// later sample: the samples kept move up in number instead, by as many as were
+    /// dropped. Returns how many that was.
+    pub fn drop_from(&mut self, seq: u64) -> u64 {
+        let keep = self.index(seq).unwrap_or(0).min(self.samples.len());
+        let dropped = (self.samples.len() - keep) as u64;
+        self.samples.truncate(keep);
+        self.first_seq += dropped;
+        dropped
     }
 
     /// Samples sent in `[t0, t1]`, oldest first.
@@ -178,7 +191,7 @@ pub struct WindowStats {
 
 impl WindowStats {
     pub fn loss_pct(&self) -> Option<f32> {
-        (self.sent > 0).then(|| self.lost as f32 * 100.0 / self.sent as f32)
+        (self.sent > 0).then_some(self.lost as f32 * 100.0 / self.sent as f32)
     }
 }
 
@@ -246,6 +259,25 @@ mod tests {
         let ts: Vec<f64> = h.range(2.0, 4.0).map(|s| s.t).collect();
         assert_eq!(ts, [2.0, 3.0, 4.0]);
         assert_eq!(h.range(20.0, 30.0).count(), 0);
+    }
+
+    #[test]
+    fn dropped_probes_fill_in_nothing_when_they_finish() {
+        let mut h = History::new();
+        let seqs: Vec<u64> = (0..5).map(|i| h.push_pending(i as f64)).collect();
+        for &seq in &seqs[..3] {
+            assert!(h.complete(seq, reply(seq as f32)));
+        }
+        assert_eq!(h.drop_from(seqs[3]), 2);
+        assert_eq!((h.len(), h.next_seq()), (3, 5), "the next sample's number is a new one");
+        assert_eq!(h.push_pending(5.0), 5);
+
+        // The two dropped probes finish late, and change neither what was kept nor the new one.
+        assert!(!h.complete(seqs[3], reply(99.0)));
+        assert!(!h.complete(seqs[4], reply(99.0)));
+        let rtts: Vec<_> = h.range(0.0, 9.0).map(Sample::rtt_ms).collect();
+        assert_eq!(rtts, [Some(0.0), Some(1.0), Some(2.0), None]);
+        assert!(h.complete(5, reply(5.0)));
     }
 
     #[test]

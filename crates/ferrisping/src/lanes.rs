@@ -4,6 +4,7 @@
 //! tooltip, so a dozen hosts fit on a laptop screen.
 
 use std::cell::RefCell;
+use std::net::IpAddr;
 
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -45,6 +46,12 @@ const RECENT_SWITCH_SECS: f64 = 15.0 * 60.0;
 /// The name on a change of route's line.
 const ROUTE_NAME: &str = "new route";
 const HEADER_HEIGHT: f32 = 30.0;
+/// How many hosts must never have answered before the header offers to remove them.
+/// Fewer are as quick to remove by themselves.
+const SILENT_MIN: usize = 3;
+/// The room for the header's title, and around the text of the button beside it.
+const HEADER_TITLE_WIDTH: f32 = 48.0;
+const HEADER_BUTTON_PADDING: egui::Vec2 = vec2(6.0, 2.0);
 const MAX_LANE_HEIGHT: f32 = 170.0;
 /// The shortest lane with room for the numbers.
 const MIN_LANE_HEIGHT: f32 = 90.0;
@@ -84,6 +91,8 @@ pub struct View {
 #[derive(Debug)]
 pub enum LaneAction {
     Remove(HostId),
+    /// Remove several hosts at once, which can be undone.
+    RemoveAll(Vec<HostId>),
     Move(HostId, usize),
     Copy(String),
     TraceRoute(HostId),
@@ -118,6 +127,23 @@ pub struct LanesOutput {
 /// The lanes' height with every lane at full height, which is as tall as they get.
 pub fn natural_height(count: usize) -> f32 {
     HEADER_HEIGHT + count as f32 * MAX_LANE_HEIGHT + 2.0
+}
+
+/// The hosts that never answered, which a subnet has plenty of.
+pub fn never_answered(hosts: &[Host]) -> Vec<HostId> {
+    hosts.iter().filter(|h| h.never_answered()).map(|h| h.id).collect()
+}
+
+/// The /24 a host is in, by the IPv4 address it's pinged at. That's the biggest subnet
+/// the add box takes.
+fn subnet(host: &Host) -> Option<[u8; 3]> {
+    match host.addr? {
+        IpAddr::V4(addr) => {
+            let [a, b, c, _] = addr.octets();
+            Some([a, b, c])
+        }
+        IpAddr::V6(_) => None,
+    }
 }
 
 /// What a lane has room to show.
@@ -166,20 +192,8 @@ pub fn show(ui: &mut Ui, state: &State, view: &View, clock: &Clock, p: &'static 
             let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
             let mut axis: Option<PlotTransform> = None;
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                for (index, host) in state.hosts.iter().enumerate() {
-                    let transform = lane(
-                        ui,
-                        host,
-                        &state.networks,
-                        index,
-                        count,
-                        lane_height,
-                        style,
-                        view,
-                        clock,
-                        p,
-                        &mut out,
-                    );
+                for index in 0..count {
+                    let transform = lane(ui, state, index, lane_height, style, view, clock, p, &mut out);
                     axis = axis.or(transform);
                 }
             });
@@ -187,18 +201,60 @@ pub fn show(ui: &mut Ui, state: &State, view: &View, clock: &Clock, p: &'static 
                 let bounds = transform.bounds();
                 out.bounds = Some((bounds.min()[0], bounds.max()[0]));
             }
-            paint_header(ui, header, axis.as_ref(), clock, p);
+            // Last, so that the lanes' own ids are the same with the button and without.
+            let title = !remove_silent(ui, header, &state.hosts, p, &mut out);
+            paint_header(ui, header, title, axis.as_ref(), clock, p);
         });
     out
+}
+
+/// Once several hosts have never answered, a button in the header that removes them.
+/// Returns whether it took the place of the column's title, as it does in a narrow window.
+fn remove_silent(ui: &mut Ui, header: Rect, hosts: &[Host], p: &Palette, out: &mut LanesOutput) -> bool {
+    let silent = never_answered(hosts);
+    if silent.len() < SILENT_MIN {
+        return false;
+    }
+    let left = header.left() + 26.0;
+    let right = header.left() + info_width(header.width());
+    let font = theme::font(12.0);
+    let long = format!("Remove {} that never answered", silent.len());
+    let width = |text: &str| {
+        let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), p.text);
+        galley.size().x + 2.0 * HEADER_BUTTON_PADDING.x
+    };
+    let beside_title = left + HEADER_TITLE_WIDTH + width(&long) <= right;
+    let (rect, layout, text) = if beside_title {
+        let rect = Rect::from_x_y_ranges(left..=right, header.y_range());
+        (rect, Layout::right_to_left(Align::Center), long)
+    } else {
+        // The gap before the graphs is free up here.
+        let rect = Rect::from_x_y_ranges(left..=right + GRAPH_GAP, header.y_range());
+        let text = format!("Remove {} silent", silent.len());
+        (rect, Layout::left_to_right(Align::Center), text)
+    };
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+    ui.spacing_mut().button_padding = HEADER_BUTTON_PADDING;
+    ui.spacing_mut().interact_size.y = 0.0;
+    let button = Button::new(RichText::new(text).font(font).color(p.text_secondary));
+    if ui
+        .add(button)
+        .on_hover_text(
+            "Stop watching the hosts that have never replied. A host that answered before and is \
+             down now stays.",
+        )
+        .clicked()
+    {
+        out.actions.push(LaneAction::RemoveAll(silent));
+    }
+    !beside_title
 }
 
 #[allow(clippy::too_many_arguments)]
 fn lane(
     ui: &mut Ui,
-    host: &Host,
-    networks: &Networks,
+    state: &State,
     index: usize,
-    count: usize,
     height: f32,
     style: LaneStyle,
     view: &View,
@@ -206,6 +262,7 @@ fn lane(
     p: &'static Palette,
     out: &mut LanesOutput,
 ) -> Option<PlotTransform> {
+    let (host, networks) = (&state.hosts[index], &state.networks);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let painter = ui.painter().clone();
     if index > 0 {
@@ -240,9 +297,9 @@ fn lane(
         ui, info_rect, host, networks, &stats, style, view.now, hovered, clock, p, out,
     );
     let plot = graph(ui, plot_rect, host, networks, style, view, clock, p, out);
-    lane_menu(&response, host, networks, index, count, out);
+    lane_menu(&response, state, index, out);
     if let Some(plot) = &plot {
-        lane_menu(&plot.0, host, networks, index, count, out);
+        lane_menu(&plot.0, state, index, out);
     }
     plot.map(|(_, transform)| transform)
 }
@@ -962,7 +1019,8 @@ fn hover_text(
     }
 }
 
-fn lane_menu(response: &Response, host: &Host, networks: &Networks, index: usize, count: usize, out: &mut LanesOutput) {
+fn lane_menu(response: &Response, state: &State, index: usize, out: &mut LanesOutput) {
+    let (host, networks) = (&state.hosts[index], &state.networks);
     response.context_menu(|ui| {
         if ui
             .add_enabled(host.addr.is_some(), Button::new("Trace route"))
@@ -1010,7 +1068,10 @@ fn lane_menu(response: &Response, host: &Host, networks: &Networks, index: usize
             out.actions.push(LaneAction::Move(host.id, index - 1));
             ui.close();
         }
-        if ui.add_enabled(index + 1 < count, Button::new("Move down")).clicked() {
+        if ui
+            .add_enabled(index + 1 < state.hosts.len(), Button::new("Move down"))
+            .clicked()
+        {
             out.actions.push(LaneAction::Move(host.id, index + 1));
             ui.close();
         }
@@ -1019,20 +1080,35 @@ fn lane_menu(response: &Response, host: &Host, networks: &Networks, index: usize
             out.actions.push(LaneAction::Remove(host.id));
             ui.close();
         }
+        if let Some(net @ [a, b, c]) = subnet(host) {
+            let together = state.hosts.iter().filter(|h| subnet(h) == Some(net));
+            let ids: Vec<HostId> = together.map(|h| h.id).collect();
+            if ids.len() > 1
+                && ui
+                    .button(format!("Remove all {} in {a}.{b}.{c}.0/24", ids.len()))
+                    .on_hover_text("Stop watching every host with an address in this subnet, and keep the rest")
+                    .clicked()
+            {
+                out.actions.push(LaneAction::RemoveAll(ids));
+                ui.close();
+            }
+        }
     });
 }
 
-/// Column title over the host info, and time labels over the graphs that line up
-/// with the graphs' grid lines.
-fn paint_header(ui: &Ui, rect: Rect, axis: Option<&PlotTransform>, clock: &Clock, p: &Palette) {
+/// Column title over the host info, if there's room for it, and time labels over the
+/// graphs that line up with the graphs' grid lines.
+fn paint_header(ui: &Ui, rect: Rect, title: bool, axis: Option<&PlotTransform>, clock: &Clock, p: &Palette) {
     let painter = ui.painter();
-    painter.text(
-        pos2(rect.left() + 26.0, rect.center().y + 1.0),
-        Align2::LEFT_CENTER,
-        "HOST",
-        theme::font_semibold(11.0),
-        p.text_muted,
-    );
+    if title {
+        painter.text(
+            pos2(rect.left() + 26.0, rect.center().y + 1.0),
+            Align2::LEFT_CENTER,
+            "HOST",
+            theme::font_semibold(11.0),
+            p.text_muted,
+        );
+    }
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
     let Some(transform) = axis else {
         return;

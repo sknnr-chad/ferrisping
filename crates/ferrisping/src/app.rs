@@ -11,7 +11,8 @@ use eframe::egui::{
     vec2,
 };
 use ferrisping_core::{
-    Host, HostId, HostStatus, Monitor, ProbeSettings, State, TargetSpec, TraceSettings, now_secs, parse_targets,
+    Host, HostId, HostStatus, Monitor, ProbeSettings, Removed, State, TargetSpec, TraceSettings, now_secs,
+    parse_targets,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +56,8 @@ const LANES_MIN_HEIGHT: f32 = 180.0;
 const LANES_MIN_WIDTH: f32 = 420.0;
 /// How long the status bar says probes are being skipped after the last one was.
 const SKIPPING_SHOWN_SECS: f64 = 10.0;
+/// How long the status bar offers to undo removing several hosts.
+const UNDO_SHOWN: Duration = Duration::from_secs(10);
 /// What FerrisPing sends over the network, in full.
 const PRIVACY_URL: &str = "https://ferrisping.com/#privacy";
 /// The setting's name, in the notice and the menu.
@@ -173,11 +176,18 @@ struct Screenshot {
     requested: bool,
 }
 
+/// Hosts just removed together, while the status bar offers to undo it.
+struct Undo {
+    removed: Removed,
+    until: Instant,
+}
+
 /// Changes collected while drawing and applied once the state lock is released.
 enum Action {
     Add(Vec<TargetSpec>),
     Lane(LaneAction),
     Route(RouteAction),
+    UndoRemove,
     SetInterval(Duration),
     SetNetworkLookups(bool),
     TogglePause,
@@ -211,6 +221,7 @@ pub struct FerrisPingApp {
     /// The routes a host's traffic took in a stretch of time picked on its graph,
     /// shown in the route panel's place while it's open.
     routes_seen: Option<RouteHistory>,
+    undo: Option<Undo>,
     rename: Option<Rename>,
     notice: Option<Notice>,
     /// The notice has been answered, on this run or an earlier one.
@@ -309,6 +320,7 @@ impl FerrisPingApp {
             route_fit: ROUTE_MIN_HEIGHT,
             route_on_start: args.route,
             routes_seen: None,
+            undo: None,
             rename: None,
             notice,
             notice_answered: saved.notice_answered,
@@ -429,7 +441,7 @@ impl FerrisPingApp {
 
                     // The right-hand group is laid out right to left.
                     let controls = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.overflow_menu(ui, p, settings, actions);
+                        self.overflow_menu(ui, p, settings, hosts, actions);
                         let (glyph, fallback, label) = if settings.paused {
                             (theme::ICON_PLAY, "▶", "Resume")
                         } else {
@@ -471,7 +483,14 @@ impl FerrisPingApp {
             });
     }
 
-    fn overflow_menu(&mut self, ui: &mut Ui, p: &Palette, settings: &ProbeSettings, actions: &mut Vec<Action>) {
+    fn overflow_menu(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        settings: &ProbeSettings,
+        hosts: &[Host],
+        actions: &mut Vec<Action>,
+    ) {
         ui.menu_button(theme::icon(theme::ICON_MORE, "⋯"), |ui| {
             ui.set_min_width(200.0);
             ui.label(RichText::new("Theme").size(12.0).color(p.text_muted));
@@ -526,6 +545,27 @@ impl FerrisPingApp {
                 actions.push(Action::ClearData);
                 ui.close();
             }
+            let silent = lanes::never_answered(hosts);
+            let label = match silent.len() {
+                0 => "Remove hosts that never answered".to_string(),
+                n => format!("Remove {n} that never answered"),
+            };
+            if ui
+                .add_enabled(!silent.is_empty(), Button::new(label))
+                .on_hover_text("A host that answered before and is down now stays")
+                .clicked()
+            {
+                actions.push(Action::Lane(LaneAction::RemoveAll(silent)));
+                ui.close();
+            }
+            if ui
+                .add_enabled(!hosts.is_empty(), Button::new("Remove all hosts"))
+                .clicked()
+            {
+                let all = hosts.iter().map(|h| h.id).collect();
+                actions.push(Action::Lane(LaneAction::RemoveAll(all)));
+                ui.close();
+            }
             if self.tray.is_some() && self.close_to_tray {
                 ui.separator();
                 if ui.button("Quit FerrisPing").clicked() {
@@ -540,7 +580,15 @@ impl FerrisPingApp {
         .accessible_name("More options");
     }
 
-    fn status_bar(&mut self, ui: &mut Ui, p: &Palette, state: &State, settings: &ProbeSettings, now: f64) {
+    fn status_bar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        state: &State,
+        settings: &ProbeSettings,
+        now: f64,
+        actions: &mut Vec<Action>,
+    ) {
         egui::Panel::bottom("status")
             .exact_size(34.0)
             .frame(Frame::new().fill(p.surface).inner_margin(Margin::symmetric(12, 0)))
@@ -553,6 +601,7 @@ impl FerrisPingApp {
                     if ui.add(Button::selectable(self.show_events, label)).clicked() {
                         self.show_events = !self.show_events;
                     }
+                    self.offer_undo(ui, p, actions);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(summary(state, settings)).size(12.5).color(p.text_muted));
                         if state.probes_skipped_at.is_some_and(|t| now - t < SKIPPING_SHOWN_SECS) {
@@ -562,6 +611,37 @@ impl FerrisPingApp {
                     });
                 });
             });
+    }
+
+    /// Say how many hosts were just removed together, and offer to put them back.
+    fn offer_undo(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>) {
+        let Some(undo) = &self.undo else {
+            return;
+        };
+        let left = undo.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.undo = None;
+            return;
+        }
+        // Take the offer away in time, even while nothing else redraws the window.
+        ui.ctx().request_repaint_after(left);
+        ui.add_space(12.0);
+        let hosts = match undo.removed.len() {
+            1 => "1 host".to_string(),
+            n => format!("{n} hosts"),
+        };
+        ui.label(
+            RichText::new(format!("Removed {hosts}"))
+                .size(12.5)
+                .color(p.text_secondary),
+        );
+        if ui
+            .button("Undo")
+            .on_hover_text("Put them back where they were, with their graphs")
+            .clicked()
+        {
+            actions.push(Action::UndoRemove);
+        }
     }
 
     fn empty_state(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>) {
@@ -635,23 +715,43 @@ impl FerrisPingApp {
         }
     }
 
+    /// Close the route panel if it's about one of these hosts, which are being removed.
+    fn close_route_of(&mut self, gone: &[HostId]) {
+        if self.route.as_ref().is_some_and(|view| gone.contains(&view.host)) {
+            self.route = None;
+        }
+        if self.routes_seen.as_ref().is_some_and(|seen| gone.contains(&seen.host)) {
+            self.routes_seen = None;
+        }
+    }
+
     fn apply(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Add(specs) => add_hosts(&self.monitor, specs),
                 Action::Lane(LaneAction::Remove(id)) => {
-                    if self.route.as_ref().is_some_and(|view| view.host == id) {
-                        self.route = None;
-                    }
-                    if self.routes_seen.as_ref().is_some_and(|seen| seen.host == id) {
-                        self.routes_seen = None;
-                    }
+                    self.close_route_of(&[id]);
                     // Kept with the hosts added before, to add again.
                     let input = self.monitor.read().host(id).map(|h| h.spec.to_input());
                     if let Some(input) = input {
                         self.adding.remember(&input);
                     }
                     self.monitor.remove(id);
+                }
+                Action::Lane(LaneAction::RemoveAll(ids)) => {
+                    self.close_route_of(&ids);
+                    // Not kept with the hosts added before: a subnet would push out
+                    // everything typed. Undo brings these back.
+                    let removed = self.monitor.remove_all(&ids);
+                    self.undo = (!removed.is_empty()).then(|| Undo {
+                        removed,
+                        until: Instant::now() + UNDO_SHOWN,
+                    });
+                }
+                Action::UndoRemove => {
+                    if let Some(undo) = self.undo.take() {
+                        self.monitor.restore(undo.removed);
+                    }
                 }
                 Action::Lane(LaneAction::Move(id, to)) => self.monitor.move_host(id, to),
                 Action::Lane(LaneAction::Copy(text)) | Action::Route(RouteAction::Copy(text)) => {
@@ -956,7 +1056,7 @@ impl eframe::App for FerrisPingApp {
         let mut actions = Vec::new();
 
         self.toolbar(ui, p, &settings, &state.hosts, &mut actions);
-        self.status_bar(ui, p, &state, &settings, now);
+        self.status_bar(ui, p, &state, &settings, now, &mut actions);
         let mut show_events = self.show_events;
         egui::Panel::right("events")
             .resizable(true)
