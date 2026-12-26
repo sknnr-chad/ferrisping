@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 dns-lookup = "4.0.2"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "time", "sync", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO"] }
