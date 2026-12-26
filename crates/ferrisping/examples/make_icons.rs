@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use resvg::tiny_skia::{Color, FilterQuality, Paint, Pixmap, PixmapPaint, Rect, Transform};
-use resvg::usvg::{Options, Tree};
+use resvg::usvg::{Options, Resolvers, Tree};
 
 /// Sizes Windows asks an .ico for at 100-200% display scaling.
 const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
@@ -111,7 +111,8 @@ impl Icons {
 
 fn load(path: &Path) -> Tree {
     let svg = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    Tree::from_data(&svg, &Options::default()).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+    Tree::from_data(&svg, &Options::default(), &Resolvers::default())
+        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
 fn png(pixmap: &Pixmap) -> Vec<u8> {
