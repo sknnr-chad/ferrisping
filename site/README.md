@@ -5,7 +5,7 @@ code of its own. The page has no scripts, cookies or analytics, and follows the 
 
 ## Preview
 
-You need Node.js 22.18 or newer. In this folder:
+You need Node.js 22.19 or newer. In this folder:
 
 ```
 npm install

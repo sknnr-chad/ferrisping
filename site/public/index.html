@@ -83,19 +83,31 @@
         </li>
         <li>
           <h3>Alerts as Windows notifications</h3>
-          <p>When a host stops answering and answers again, when its traffic switches to another network, and when its loss or round trips cross limits you set, for every host or for one. They come from FerrisPing's tray icon, so nothing goes over the network. Turn on <strong>Keep running in the tray when closed</strong> to keep pinging with the window closed.</p>
+          <p>When a host stops answering and answers again, when its traffic switches to another network, and when its loss or round trips cross limits you set, for every host or for one. They come from FerrisPing's tray icon, so nothing goes over the network.</p>
+        </li>
+        <li>
+          <h3>A tray icon</h3>
+          <p>Its tooltip says how many hosts are down, and its menu pauses pinging or quits. With <strong>Keep running in the tray when closed</strong> on, &#10005; hides the window and FerrisPing keeps pinging. Click the icon to bring the window back.</p>
         </li>
         <li>
           <h3>Continuous traceroute</h3>
-          <p>Every hop on the way to a host, measured again and again (like mtr or pathping), so loss and delay can be pinned on one hop. To look back, Shift+drag across a graph for the routes the host's traffic took then, and where they changed.</p>
+          <p>Every hop on the way to a host, measured again and again (like mtr or pathping), so loss and delay can be pinned on one hop.</p>
         </li>
         <li>
           <h3>The network your traffic leaves through</h3>
           <p>Each lane names the first public network on its route (&ldquo;via Comcast&rdquo;), checks it every 30 seconds, and logs a change. That's handy at a site with two ISPs. You can rename networks to what you call them.</p>
         </li>
         <li>
+          <h3>Routes over time</h3>
+          <p>Shift+drag across a graph to see the routes the host's traffic took in that stretch of time, and where they differ. A dotted line on the graph marks each change of route.</p>
+        </li>
+        <li>
           <h3>Quick to fill</h3>
           <p>Add names or addresses separated by commas, ranges like <code>10.0.0.1-20</code> or <code>10.0.0.1-10.0.0.20</code>, a subnet up to a /24 like <code>10.0.0.0/24</code> (without its network and broadcast addresses), IPv6 addresses, and a label after an address (<code>10.0.0.5 Office edge</code>). A list pasted with a host on each line adds every host, and the &#8964; beside the box opens a bigger box and the hosts you added or removed before, to add again with a click.</p>
+        </li>
+        <li>
+          <h3>Quick to clear out</h3>
+          <p>Once several hosts have never answered, as after adding a subnet, a button above the lanes removes them all. A host that answered before and is down now stays. Right-click a host to remove every host in its /24, or choose <strong>Remove all hosts</strong> in More options (&#8943;). For 10 seconds afterwards, <strong>Undo</strong> puts them back with their graphs.</p>
         </li>
         <li>
           <h3>Jitter strips</h3>

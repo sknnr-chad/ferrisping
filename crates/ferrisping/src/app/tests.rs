@@ -2819,9 +2819,10 @@ fn route_to_cloudflare(harness: &mut Harness<'_, FerrisPingApp>) {
         for addr in ["68.85.112.1", "68.86.90.25", "68.86.85.130", "68.86.166.42"] {
             state.networks.insert_for_test(router(addr), 7922, COMCAST);
         }
-        for addr in ["172.71.144.3", "1.1.1.1"] {
-            state.networks.insert_for_test(router(addr), 13335, CLOUDFLARE);
-        }
+        // Not 1.1.1.1 itself: the app never asks who runs a host being watched.
+        state
+            .networks
+            .insert_for_test(router("172.71.144.3"), 13335, CLOUDFLARE);
     });
 
     let target = router("1.1.1.1");
