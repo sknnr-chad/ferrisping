@@ -175,7 +175,10 @@ fn panel(adding: &mut Adding, p: &Palette, opener: &Response, hosts: &[Host], ou
             );
             let edit = ui.add(
                 TextEdit::multiline(&mut adding.list)
-                    .hint_text("Names or IP addresses, a host on each line or separated by commas")
+                    .hint_text(
+                        "Names or IP addresses, a host on each line or separated by commas. With a port, \
+                         like server:443, the port is checked.",
+                    )
                     .desired_rows(4)
                     .desired_width(f32::INFINITY),
             );
@@ -203,7 +206,7 @@ fn panel(adding: &mut Adding, p: &Palette, opener: &Response, hosts: &[Host], ou
 
 /// The hosts added before that aren't all watched now, to add again with a click.
 fn recent(ui: &mut Ui, adding: &mut Adding, p: &Palette, hosts: &[Host], out: &mut AddOutput) {
-    let watched: HashSet<(Family, String)> = hosts.iter().map(|h| key(&h.spec)).collect();
+    let watched: HashSet<(Family, String, Option<u16>)> = hosts.iter().map(|h| key(&h.spec)).collect();
     let shown: Vec<String> = adding
         .recent
         .iter()
@@ -254,8 +257,8 @@ fn recent(ui: &mut Ui, adding: &mut Adding, p: &Palette, hosts: &[Host], out: &m
 }
 
 /// A host as [`TargetSpec::same_host`] tells them apart.
-fn key(spec: &TargetSpec) -> (Family, String) {
-    (spec.family, spec.host.to_ascii_lowercase())
+fn key(spec: &TargetSpec) -> (Family, String, Option<u16>) {
+    (spec.family, spec.host.to_ascii_lowercase(), spec.port)
 }
 
 #[cfg(test)]
@@ -282,9 +285,10 @@ mod tests {
         adding.remember("example.com; 192.0.2.2 Front desk");
         adding.remember("EXAMPLE.com");
         assert_eq!(adding.recent, ["EXAMPLE.com", "192.0.2.2 Front desk", "192.0.2.1"]);
-        // The same address over another family is another host.
+        // The same address over another family is another host, and so is a port of it.
         adding.remember("ipv6:example.com");
-        assert_eq!(adding.recent.len(), 4);
+        adding.remember("example.com:443");
+        assert_eq!(adding.recent.len(), 5);
     }
 
     #[test]

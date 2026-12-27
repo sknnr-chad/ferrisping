@@ -9,10 +9,13 @@ use crate::icmp::EchoStatus;
 pub enum Outcome {
     /// Sent, still waiting for the answer or the timeout.
     Pending,
+    /// Answered, or for a port, the connection opened: its round trip is the time that took.
     Reply {
         rtt_ms: f32,
     },
     Lost(EchoStatus),
+    /// The host is there, but refused the connection to its port.
+    Refused,
 }
 
 /// One probe, stamped with the time it was sent.
@@ -31,8 +34,9 @@ impl Sample {
         }
     }
 
-    pub fn is_lost(&self) -> bool {
-        matches!(self.outcome, Outcome::Lost(_))
+    /// Whether it got no reply, or its connection was refused.
+    pub fn failed(&self) -> bool {
+        matches!(self.outcome, Outcome::Lost(_) | Outcome::Refused)
     }
 }
 
@@ -147,7 +151,7 @@ impl History {
         for sample in self.range(t0, t1) {
             match sample.outcome {
                 Outcome::Pending => {}
-                Outcome::Lost(_) => {
+                Outcome::Lost(_) | Outcome::Refused => {
                     stats.sent += 1;
                     stats.lost += 1;
                 }
@@ -181,6 +185,7 @@ pub struct WindowStats {
     /// Probes with a final outcome.
     pub sent: u32,
     pub received: u32,
+    /// Probes that got no reply, and connections that were refused.
     pub lost: u32,
     pub min_ms: Option<f32>,
     pub avg_ms: Option<f32>,
@@ -248,6 +253,22 @@ mod tests {
         assert!((s.avg_ms.unwrap() - 14.666_667).abs() < 1e-3);
         assert_eq!(s.jitter_ms, Some(8.0));
         assert_eq!(s.loss_pct(), Some(25.0));
+    }
+
+    #[test]
+    fn a_refused_connection_counts_as_a_failure() {
+        let mut h = History::new();
+        for (i, outcome) in [reply(1.0), Outcome::Refused, reply(3.0), Outcome::Refused]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = h.push_pending(i as f64);
+            h.complete(seq, outcome);
+        }
+        let s = h.stats(0.0, 10.0);
+        assert_eq!((s.sent, s.received, s.lost), (4, 2, 2));
+        assert_eq!((s.avg_ms, s.loss_pct()), (Some(2.0), Some(50.0)));
+        assert!(h.get(1).unwrap().failed() && !h.get(2).unwrap().failed());
     }
 
     #[test]

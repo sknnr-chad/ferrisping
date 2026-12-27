@@ -11,8 +11,8 @@ use eframe::egui::{
     vec2,
 };
 use ferrisping_core::{
-    Host, HostId, HostStatus, Monitor, ProbeSettings, Removed, State, TargetSpec, TraceSettings, now_secs,
-    parse_targets,
+    Host, HostId, HostStatus, Monitor, PORT_INTERVAL_MIN, ProbeSettings, Removed, State, TargetSpec, TraceSettings,
+    now_secs, parse_targets,
 };
 use serde::{Deserialize, Serialize};
 
@@ -552,7 +552,9 @@ impl FerrisPingApp {
             };
             if ui
                 .add_enabled(!silent.is_empty(), Button::new(label))
-                .on_hover_text("A host that answered before and is down now stays")
+                .on_hover_text(
+                    "A host that answered before and is down now stays, and so does one that refused a connection",
+                )
                 .clicked()
             {
                 actions.push(Action::Lane(LaneAction::RemoveAll(silent)));
@@ -663,7 +665,7 @@ impl FerrisPingApp {
             ui.label(
                 RichText::new(format!(
                     "{how} Add several at once with commas, a range like 10.0.0.1-20, or a \
-                     subnet like 10.0.0.0/24."
+                     subnet like 10.0.0.0/24. To watch a service, add its port, like server:443."
                 ))
                 .color(p.text_secondary),
             );
@@ -698,7 +700,7 @@ impl FerrisPingApp {
         });
     }
 
-    fn view(&self, now: f64, settings: &ProbeSettings) -> View {
+    fn view(&self, now: f64) -> View {
         let window = self.window_secs as f64;
         let (t0, t1) = match self.bounds {
             Some(bounds) if !self.live => bounds,
@@ -709,7 +711,6 @@ impl FerrisPingApp {
             t0,
             t1,
             live: self.live,
-            interval: settings.interval.as_secs_f64(),
             jitter: self.show_jitter,
             span: self.routes_seen.as_ref().map(|seen| (seen.host, seen.t0, seen.t1)),
         }
@@ -805,8 +806,12 @@ impl FerrisPingApp {
                     let state = self.monitor.read();
                     let Some(host) = state.host(id) else { continue };
                     // The host as it was added, and the address it resolved to.
-                    let mut address = host.spec.host.clone();
-                    if let Some(addr) = host.addr.map(|addr| addr.to_string()).filter(|addr| *addr != address) {
+                    let mut address = host.spec.target().into_owned();
+                    if let Some(addr) = host
+                        .addr
+                        .map(|addr| addr.to_string())
+                        .filter(|addr| *addr != host.spec.host)
+                    {
                         address = format!("{address}  ·  {addr}");
                     }
                     self.rename = Some(Rename {
@@ -942,8 +947,10 @@ impl FerrisPingApp {
             );
             ui.add_space(6.0);
             for text in [
-                "FerrisPing pings each host you add, and looks up its name through your DNS server. An open \
-                 route is traced every second, and its routers' names are looked up the same way.",
+                "FerrisPing pings each host you add, and looks up its name through your DNS server. For a \
+                 port you add, like server:443, it opens a connection and closes it again without sending \
+                 any data. An open route is traced every second, and its routers' names are looked up the \
+                 same way.",
                 "To show which network each host's traffic leaves through (\"via Comcast\"), the routes it \
                  took over the last day and who runs each router on a route, it can also trace the first hops \
                  to each host every 30 seconds, and ask \
@@ -995,9 +1002,15 @@ impl FerrisPingApp {
             }
             self.alerts_dialog = None;
         }
-        if let Some(dialog) = &mut self.host_alerts_dialog
-            && let Some(outcome) = dialog.show(ctx, p, settings.interval, &self.alerts)
-        {
+        let Some(dialog) = &mut self.host_alerts_dialog else {
+            return;
+        };
+        let interval = {
+            let state = self.monitor.read();
+            let host = state.host(dialog.host);
+            host.map_or(settings.interval, |host| state.interval_of(host))
+        };
+        if let Some(outcome) = dialog.show(ctx, p, interval, &self.alerts) {
             if let Outcome::Saved(alerts) = outcome {
                 self.monitor.set_host_alerts(dialog.host, alerts);
             }
@@ -1134,7 +1147,7 @@ impl eframe::App for FerrisPingApp {
                     self.empty_state(ui, p, &mut actions);
                     return;
                 }
-                let view = self.view(now, &settings);
+                let view = self.view(now);
                 let out = lanes::show(ui, &state, &view, &self.clock, p);
                 if out.left_live {
                     self.live = false;
@@ -1243,17 +1256,21 @@ fn redraw_interval(window_secs: u64) -> Duration {
 /// tell a hidden window from a shown one, so it would go on drawing graphs nobody sees.
 const HIDDEN_REDRAW: Duration = Duration::from_secs(1);
 
-/// `6 hosts · 5 up · 1 down · every 1 s · 2 s timeout`
+/// `6 hosts · 4 up · 1 refused · 1 down · every 1 s · 2 s timeout`
 fn summary(state: &State, settings: &ProbeSettings) -> String {
     let count = |status| state.hosts.iter().filter(|h| h.status == status).count();
     let hosts = state.hosts.len();
     let mut parts = vec![format!("{hosts} host{}", if hosts == 1 { "" } else { "s" })];
-    let (up, down) = (count(HostStatus::Up), count(HostStatus::Down));
     if hosts > 0 {
-        parts.push(format!("{up} up"));
+        parts.push(format!("{} up", count(HostStatus::Up)));
     }
-    if down > 0 {
-        parts.push(format!("{down} down"));
+    for (count, name) in [
+        (count(HostStatus::Refused), "refused"),
+        (count(HostStatus::Down), "down"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {name}"));
+        }
     }
     if settings.paused {
         parts.push("paused".into());
@@ -1305,7 +1322,10 @@ fn interval_picker(ui: &mut Ui, settings: &ProbeSettings, actions: &mut Vec<Acti
             }
         })
         .response
-        .on_hover_text("How often each host is pinged")
+        .on_hover_text(format!(
+            "How often each host is pinged. Ports are checked as often, but at most every {}.",
+            format::interval(PORT_INTERVAL_MIN)
+        ))
         .accessible_name("Ping interval");
     if chosen != current {
         actions.push(Action::SetInterval(Duration::from_millis(chosen)));

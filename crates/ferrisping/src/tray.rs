@@ -215,7 +215,7 @@ pub fn still_running() -> Banner {
     }
 }
 
-/// The icon's tooltip: `FerrisPing · 6 hosts · 1 down`.
+/// The icon's tooltip: `FerrisPing · 6 hosts · 1 refused · 1 down`.
 pub fn tooltip(state: &State) -> String {
     let mut parts = vec!["FerrisPing".to_string()];
     parts.push(match state.hosts.len() {
@@ -223,11 +223,15 @@ pub fn tooltip(state: &State) -> String {
         1 => "1 host".to_string(),
         n => format!("{n} hosts"),
     });
-    let down = state.hosts.iter().filter(|h| h.status == HostStatus::Down).count();
     if state.settings.paused {
         parts.push("paused".to_string());
-    } else if down > 0 {
-        parts.push(format!("{down} down"));
+    } else {
+        for (status, name) in [(HostStatus::Refused, "refused"), (HostStatus::Down, "down")] {
+            let count = state.hosts.iter().filter(|h| h.status == status).count();
+            if count > 0 {
+                parts.push(format!("{count} {name}"));
+            }
+        }
     }
     parts.join(" · ")
 }
@@ -265,10 +269,14 @@ pub fn banner(alerts: &[Alert]) -> Banner {
                 text: detail(alert),
             }
         }
-        [(phrase, names)] => Banner {
-            title: format!("{} hosts {}", names.len(), phrase.several),
-            text: list(names),
-        },
+        [(phrase, names)] => {
+            let ports = alerts.iter().all(|alert| alert.event.port.is_some());
+            let what = if ports { "ports" } else { "hosts" };
+            Banner {
+                title: format!("{} {what} {}", names.len(), phrase.several),
+                text: list(names),
+            }
+        }
         _ => Banner {
             title: format!("{} alerts", alerts.len()),
             text: groups
@@ -295,9 +303,14 @@ struct Phrase {
 }
 
 fn phrase(alert: &Alert) -> Phrase {
+    let port = alert.event.port.is_some();
     let (one, several) = match &alert.event.kind {
         EventKind::Down => ("stopped answering", "stopped answering"),
+        EventKind::Refused | EventKind::OutageChanged { .. } => ("refuses connections", "refuse connections"),
+        EventKind::Up { .. } if port => ("is open again", "are open again"),
         EventKind::Up { .. } => ("is answering again", "are answering again"),
+        EventKind::Loss { .. } if port => ("is failing checks", "are failing checks"),
+        EventKind::LossEnded { .. } if port => ("is no longer failing checks", "are no longer failing checks"),
         EventKind::Loss { .. } => ("is losing pings", "are losing pings"),
         EventKind::LossEnded { .. } => ("is no longer losing pings", "are no longer losing pings"),
         EventKind::Slow { .. } => ("is slow", "are slow"),
@@ -319,11 +332,20 @@ fn phrase(alert: &Alert) -> Phrase {
 
 /// The text of a banner about one alert.
 fn detail(alert: &Alert) -> String {
-    if let Some(detail) = events::limit_detail(&alert.event.kind) {
+    let event = &alert.event;
+    if let Some(detail) = events::limit_detail(event) {
         return detail;
     }
-    let event = &alert.event;
+    let port = event.port.is_some();
     match &event.kind {
+        EventKind::Refused => format!(
+            "The host is there, but nothing accepts connections at {}.",
+            event.host_address
+        ),
+        EventKind::Down if port => format!("No answer from {}.", event.host_address),
+        EventKind::Up { outage_secs } if port => {
+            format!("It accepted no connections for {}.", format::duration(*outage_secs))
+        }
         EventKind::Down if event.host_address != event.host_name => {
             format!("No replies from {}.", event.host_address)
         }
@@ -379,10 +401,68 @@ mod tests {
                 host: HostId(1),
                 host_name: name.to_string(),
                 host_address: "192.0.2.10".to_string(),
+                port: None,
                 kind,
             },
             networks: None,
         }
+    }
+
+    fn port_alert(name: &str, kind: EventKind) -> Alert {
+        let mut alert = alert(name, kind);
+        alert.event.host_address = "192.0.2.10:443".to_string();
+        alert.event.port = Some(443);
+        alert
+    }
+
+    #[test]
+    fn a_ports_alerts_talk_of_connections() {
+        assert_eq!(
+            banner_of(&[port_alert("web-02:443", EventKind::Refused)]),
+            (
+                "web-02:443 refuses connections".into(),
+                "The host is there, but nothing accepts connections at 192.0.2.10:443.".into()
+            )
+        );
+        assert_eq!(
+            banner_of(&[port_alert("Intranet", EventKind::Down)]),
+            (
+                "Intranet stopped answering".into(),
+                "No answer from 192.0.2.10:443.".into()
+            )
+        );
+        let up = EventKind::Up { outage_secs: 130.0 };
+        assert_eq!(
+            banner_of(&[port_alert("web-02:443", up.clone())]),
+            (
+                "web-02:443 is open again".into(),
+                "It accepted no connections for 2m 10s.".into()
+            )
+        );
+        assert_eq!(
+            banner_of(&[port_alert("web-01:443", up.clone()), port_alert("web-02:443", up)]),
+            ("2 ports are open again".into(), "web-01:443 and web-02:443".into())
+        );
+        // A server and its port going down together share a line.
+        assert_eq!(
+            banner_of(&[
+                alert("web-02", EventKind::Down),
+                port_alert("web-02:443", EventKind::Down)
+            ]),
+            ("2 hosts stopped answering".into(), "web-02 and web-02:443".into())
+        );
+        let loss = EventKind::Loss {
+            lost: 6,
+            pings: 30,
+            limit_pct: 10.0,
+        };
+        assert_eq!(
+            banner_of(&[port_alert("web-02:443", loss)]),
+            (
+                "web-02:443 is failing checks".into(),
+                "6 of the last 30 checks failed. The limit is 10%.".into()
+            )
+        );
     }
 
     fn banner_of(alerts: &[Alert]) -> (String, String) {

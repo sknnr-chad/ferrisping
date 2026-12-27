@@ -1,6 +1,6 @@
 # <img src="crates/ferrisping/assets/ferrisping-64.png" width="40" alt=""> FerrisPing
 
-Watch latency, packet loss, outages and route changes for several hosts at once, on Windows.
+Watch latency, packet loss, outages, route changes and TCP ports for several hosts at once, on Windows.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ferrisping-dark.png">
@@ -17,16 +17,20 @@ FerrisPing is new (version 0.5). It runs on Windows 10 and 11; macOS and Linux a
 
 - **A lane per host**: the current round trip, average, minimum, maximum, jitter and loss, with a graph of the last
   minute up to the last 24 hours. Drag or zoom a graph to look back, and double-click it to go back to live.
+- **Port checks**: add a port, like `server:443`, and a lane of its own shows whether it accepts connections and how
+  long connecting takes. It tells a port that refuses (the host is there, the service isn't) from one that doesn't
+  answer, so you can see a server come back before its service does.
 - **Names of your own**: give a host a name when you add it, or later by right-clicking its lane and choosing
   **Rename…**, which keeps its graph. Its address shows beside the name, in the lane and in the events list.
-- **Outages logged**: a host that misses 3 replies in a row is marked down. The events list notes when it went
-  down, when it came back and how long it was out.
-- **Alerts as Windows notifications**: when a host stops answering and answers again, when its traffic switches
-  to another network, and when its loss or round trips over its last pings cross limits you set, for every host
-  or for one. Alerts that come together share a notification, which can play Windows' sound or not. They come
-  from FerrisPing's tray icon, so there's nothing to register, and nothing goes over the network.
-- **A tray icon**: its tooltip says how many hosts are down, and its menu pauses pinging or quits. With **Keep
-  running in the tray when closed** on (under More options), ✕ hides the window and FerrisPing keeps pinging;
+- **Outages logged**: a host that misses 3 replies in a row is marked down, and a port that refuses 3 connections in a
+  row is marked refused. The events list notes when it went down, when it came back and how long it was out.
+- **Alerts as Windows notifications**: when a host stops answering and answers again, when a port stops accepting
+  connections and is open again, when a host's traffic switches to another network, and when its loss or round trips
+  over its last pings cross limits you set, for every host or for one. Alerts that come together share a notification,
+  which can play Windows' sound or not. They come from FerrisPing's tray icon, so there's nothing to register, and
+  nothing goes over the network.
+- **A tray icon**: its tooltip says how many hosts are down or refusing, and its menu pauses pinging or quits. With
+  **Keep running in the tray when closed** on (under More options), ✕ hides the window and FerrisPing keeps pinging;
   click the icon to bring the window back.
 - **Continuous traceroute**: every hop on the way to a host, measured again and again (like mtr or pathping), so
   loss and delay can be pinned on one hop.
@@ -35,15 +39,16 @@ FerrisPing is new (version 0.5). It runs on Windows 10 and 11; macOS and Linux a
   rename networks to what you call them.
 - **Routes over time**: Shift+drag across a graph to see the routes the host's traffic took in that stretch of
   time, and where they differ. A dotted line on the graph marks each change of route.
-- **Quick to fill**: add names or addresses separated by commas, ranges like `10.0.0.1-20` or `10.0.0.1-10.0.0.20`,
-  a subnet up to a /24 like `10.0.0.0/24` (without its network and broadcast addresses), IPv6 addresses, and a
-  label after an address (`10.0.0.5 Office edge`). A list pasted with a host on each line adds every host. The ⌄
-  beside the box opens a bigger box, and the hosts you added or removed before, to add again with a click. In a
-  narrow window the toolbar keeps just an **Add** button, which opens the same panel.
+- **Quick to fill**: add names or addresses separated by commas, ranges like `10.0.0.1-20` or `10.0.0.1-10.0.0.20`, a
+  subnet up to a /24 like `10.0.0.0/24` (without its network and broadcast addresses), IPv6 addresses, and a label
+  after an address (`10.0.0.5 Office edge`). A port goes at the end of any of them: `server:443`, `10.0.0.1-20:3389`,
+  `10.0.0.0/24:3389`, or `[2001:db8::10]:443` with brackets around an IPv6 address. A list pasted with a host on each
+  line adds every host. The ⌄ beside the box opens a bigger box, and the hosts you added or removed before, to add
+  again with a click. In a narrow window the toolbar keeps just an **Add** button, which opens the same panel.
 - **Quick to clear out**: once several hosts have never answered, as after adding a subnet, a button above the lanes
-  removes them all. A host that answered before and is down now stays. Right-click a host to remove every host in
-  its /24, or choose **Remove all hosts** in More options (⋯). For 10 seconds afterwards, **Undo** in the status bar
-  puts them back with their graphs.
+  removes them all. A host that answered before and is down now stays, and so does one that refused a connection.
+  Right-click a host to remove every host in its /24, or choose **Remove all hosts** in More options (⋯). For 10
+  seconds afterwards, **Undo** in the status bar puts them back with their graphs.
 - **No admin rights, no installer**: one .exe that pings with the same Windows ICMP API as `ping.exe` and
   `tracert.exe`.
 - **Jitter strips**: turn on **Show jitter under graphs**, in More options (⋯), for a strip under each graph with
@@ -105,12 +110,22 @@ highlighted, and a note says from which hop round trips got longer.
   beside a router means another one took turns with it.
 - **Round trips under a millisecond are estimates.** Windows reports whole milliseconds, so FerrisPing times each
   probe itself and takes off the measured timer overhead.
+- **"Refused" and "Down" mean different things for a port.** Refused means the host, or a firewall in front of it,
+  answered that nothing accepts connections there. Down means no answer came at all: the host is off, or a firewall
+  drops the attempt without a word. Both count under **Failed**, which a port's lane shows instead of loss.
+- **Connect times aren't quite round trips.** They include the time Windows takes to open a connection, usually a few
+  tenths of a millisecond. Each check makes one attempt, so a single lost packet is a failed check.
 
 ## What FerrisPing sends over the network
 
 - Pings (ICMP echo requests) to each host you add, at the interval you pick: every second unless you change it.
-- For each host, a short traceroute every 30 seconds, up to 12 hops, to find the first public network on its way
-  and keep a day of its routes. A host that's down gets one every 2 minutes instead, and only if it answered
+- For each port you add, like `server:443`, a TCP connection to that port, opened and closed again without sending any
+  data: at the interval you pick, but at most every 2 seconds. Ports that have never answered take turns, 20 a second
+  between them. Only ports you add are checked, and their hosts aren't pinged unless you add them without the port
+  too. The service may log each check, some services block an address that connects often without logging in, and
+  security software may take a whole subnet with a port for a port scan.
+- For each host you ping, a short traceroute every 30 seconds, up to 12 hops, to find the first public network on its
+  way and keep a day of its routes. A host that's down gets one every 2 minutes instead, and only if it answered
   before.
 - While a route is open, a traceroute to that host every second.
 - DNS lookups through your usual DNS server:
@@ -120,7 +135,7 @@ highlighted, and a note says from which hop round trips got longer.
     IP-to-ASN mapping service. Those router addresses reach your DNS server and Team Cymru (see Team Cymru's
     [privacy policy](https://www.team-cymru.com/privacy)). Private addresses are never looked up.
 
-Nothing else: no telemetry, no update checks, no accounts. Pausing stops the pings and traceroutes.
+Nothing else: no telemetry, no update checks, no accounts. Pausing stops the pings, port checks and traceroutes.
 
 **Check routes and look up networks**, under More options (⋯) at the top right, turns off those short traceroutes
 and the Team Cymru lookups. Lanes then don't name the network their traffic leaves through, switches aren't logged,
@@ -137,9 +152,9 @@ summary: until it has been answered, a session leaves the setting off unless you
 ferrisping [hosts...] [--interval 0.5] [--window 15m] [--theme dark|light|system] [--route <host>]
 ```
 
-Hosts given on the command line start a one-off session that isn't saved. `--route <host>` also opens that host's
-route. A session runs on its own, while starting FerrisPing again without hosts opens the copy that's already
-running, even from the tray.
+Hosts given on the command line start a one-off session that isn't saved. They can have ports, like `server:443`.
+`--route <host>` also opens that host's route. A session runs on its own, while starting FerrisPing again without
+hosts opens the copy that's already running, even from the tray.
 
 ## Building from source
 
@@ -162,8 +177,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The UI tests drive the real window without showing it, and only ping loopback addresses. The screenshots in
-`docs/screenshots` are drawn from made-up hosts and routes. To redraw them, from the repository's root in
+The UI tests drive the real window without showing it, and only ping or connect to loopback addresses. The screenshots
+in `docs/screenshots` are drawn from made-up hosts and routes. To redraw them, from the repository's root in
 PowerShell:
 
 ```
@@ -181,8 +196,7 @@ cargo about generate about.hbs -o THIRD-PARTY-NOTICES.md
 ## Roadmap
 
 Windows comes first, and macOS and Linux are next. The pinging and DNS code is the Windows-only part, so on other
-systems FerrisPing doesn't work yet. After that: email alerts, saved host groups and TCP port checks. There are
-no dates.
+systems FerrisPing doesn't work yet. After that: email alerts and saved host groups. There are no dates.
 
 ## Contributing
 

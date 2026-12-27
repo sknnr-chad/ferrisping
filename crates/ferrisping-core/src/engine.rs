@@ -1,8 +1,9 @@
 //! Schedules probes for every host and keeps the shared state the UI reads.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -20,7 +21,8 @@ use crate::icmp::{self, EchoReply};
 use crate::network::{self, Networks};
 use crate::now_secs;
 use crate::paths::Paths;
-use crate::target::{Family, TargetSpec};
+use crate::target::{self, Family, TargetSpec};
+use crate::tcp;
 use crate::trace::{Trace, TraceSettings};
 
 /// How long samples are kept (a little over the longest graph window).
@@ -45,6 +47,13 @@ const MAX_PROBES_OUT_WAITING: usize = 256;
 /// A host whose probe was skipped tries again after this share of the interval,
 /// ahead of its next turn, so the same hosts aren't the ones skipped every time.
 const SKIPPED_RETRY_DIVISOR: u32 = 4;
+/// The least time between two checks of a port, however short the interval. A service
+/// sees each check as a visitor that leaves without a word, and some turn an address
+/// away when those come too often: OpenSSH, at about one a second.
+pub const PORT_INTERVAL_MIN: Duration = Duration::from_secs(2);
+/// Ports that never answered take turns this far apart, all of them together, so a
+/// subnet's unused addresses get 20 tries a second between them and not 20 each.
+const SILENT_PORT_GAP: Duration = Duration::from_millis(50);
 /// A streak of lost pings ends when no ping was sent for this many intervals, or
 /// [`STREAK_BREAK_MIN_SECS`] if that's longer: the computer slept, or probing was
 /// paused, and what was lost before says nothing about now.
@@ -54,6 +63,7 @@ const STREAK_BREAK_MIN_SECS: f64 = 10.0;
 /// Settings shared by every host.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeSettings {
+    /// Time between a host's probes. Ports can take longer: see [`State::interval_of`].
     pub interval: Duration,
     pub timeout: Duration,
     pub payload_len: u16,
@@ -90,8 +100,11 @@ pub enum HostStatus {
     ResolveFailed,
     /// Resolved; waiting for the first answer.
     Waiting,
+    /// Answering. For a port, accepting connections.
     Up,
     Down,
+    /// The host is there, but refuses connections to its port.
+    Refused,
 }
 
 /// One monitored host and everything measured for it.
@@ -121,13 +134,35 @@ pub struct Host {
     /// that never answered, like an unused address in a subnet, didn't stop answering.
     /// Only then is its route checked during the outage, too.
     pub(crate) was_up: bool,
-    loss_streak: u32,
-    loss_streak_start: f64,
-    /// When the last ping counted in the streak was sent.
-    loss_streak_last: f64,
+    /// It has replied, or a port has accepted or refused a connection: something is there.
+    answered: bool,
+    /// When the latest outage began, whether it's no answer or a refused connection now.
+    outage_since: f64,
+    /// Failed probes in a row, and how many of the latest of those failed alike.
+    failures: Streak,
+    alike: Streak,
+    /// The last of them: when it was sent, and the status it speaks for.
+    last_failure: Option<(f64, HostStatus)>,
     /// Next sample to feed into the up/down logic. Probes can finish out of
     /// order (a timeout ends after newer replies), so this walks in send order.
     next_to_process: u64,
+}
+
+/// Probes in a row that ended the same way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Streak {
+    count: u32,
+    /// When the first of them was sent.
+    start: f64,
+}
+
+impl Streak {
+    fn add(&mut self, t: f64) {
+        if self.count == 0 {
+            self.start = t;
+        }
+        self.count += 1;
+    }
 }
 
 impl Host {
@@ -147,35 +182,67 @@ impl Host {
             alerts: HostAlerts::default(),
             watch: Watch::default(),
             was_up: false,
-            loss_streak: 0,
-            loss_streak_start: now,
-            loss_streak_last: now,
+            answered: false,
+            outage_since: now,
+            failures: Streak::default(),
+            alike: Streak::default(),
+            last_failure: None,
             next_to_process: 0,
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> Cow<'_, str> {
         self.spec.display_name()
     }
 
     /// The address it's pinged at, once that's known; until then, the host as typed.
+    /// With the port, if that's what is checked.
     pub fn address(&self) -> String {
-        self.addr
-            .map_or_else(|| self.spec.host.clone(), |addr| addr.to_string())
+        match (self.addr, self.spec.port) {
+            (Some(addr), Some(port)) => SocketAddr::new(addr, port).to_string(),
+            (Some(addr), None) => addr.to_string(),
+            (None, _) => self.spec.target().into_owned(),
+        }
     }
 
-    /// Down, and never seen up: an unused address in a subnet, say, rather than a host
-    /// that stopped answering.
+    /// Down, and never heard from: an unused address in a subnet, say, rather than a
+    /// host that stopped answering. A host that refused a connection was heard from.
     pub fn never_answered(&self) -> bool {
-        self.status == HostStatus::Down && !self.was_up
+        self.status == HostStatus::Down && !self.answered
+    }
+
+    /// Whether it's a port that waits for a turn among those that never answered.
+    fn takes_turns(&self) -> bool {
+        self.spec.port.is_some() && self.addr.is_some() && !self.answered
+    }
+
+    /// An event of this host, as it's called now.
+    pub fn event(&self, at: f64, kind: EventKind) -> Event {
+        Event {
+            at,
+            host: self.id,
+            host_name: self.name().into_owned(),
+            host_address: self.address(),
+            port: self.spec.port,
+            kind,
+        }
     }
 
     /// For UI tests: the host answered until `at`, and is down since.
     #[doc(hidden)]
     pub fn go_down_for_test(&mut self, at: f64) {
         self.was_up = true;
+        self.answered = true;
         self.status = HostStatus::Down;
         self.status_since = at;
+        self.outage_since = at;
+    }
+
+    /// For UI tests: the host refuses connections to its port since `at`.
+    #[doc(hidden)]
+    pub fn refuse_for_test(&mut self, at: f64) {
+        self.go_down_for_test(at);
+        self.status = HostStatus::Refused;
     }
 
     /// Stop waiting for probes still out, whose results won't come: the host is off the
@@ -189,37 +256,66 @@ impl Host {
     }
 
     /// Update up/down state with one finished sample, returning an event on a change.
-    /// Lost pings sent more than `streak_break` seconds apart aren't one streak.
+    /// Failed probes sent more than `streak_break` seconds apart aren't one streak.
+    ///
+    /// An outage begins after `down_after` failures in a row, alike or not. As many
+    /// alike change what's wrong from no answer to a refused connection, or back,
+    /// within the same outage.
     fn observe(&mut self, sample: &Sample, down_after: u32, streak_break: f64) -> Option<EventKind> {
-        match sample.outcome {
-            Outcome::Pending => None,
+        let out = matches!(self.status, HostStatus::Down | HostStatus::Refused);
+        let status = match sample.outcome {
+            Outcome::Pending => return None,
             Outcome::Reply { .. } => {
-                self.loss_streak = 0;
-                let event = (self.status == HostStatus::Down).then_some(EventKind::Up {
-                    outage_secs: sample.t - self.status_since,
-                });
+                self.answered = true;
+                self.end_streaks();
                 if self.status != HostStatus::Up {
                     self.status = HostStatus::Up;
                     self.status_since = sample.t;
                 }
-                event
+                return out.then_some(EventKind::Up {
+                    outage_secs: sample.t - self.outage_since,
+                });
             }
-            Outcome::Lost(_) => {
-                if self.loss_streak == 0 || sample.t - self.loss_streak_last > streak_break {
-                    self.loss_streak = 0;
-                    self.loss_streak_start = sample.t;
-                }
-                self.loss_streak_last = sample.t;
-                self.loss_streak += 1;
-                if self.status != HostStatus::Down && self.loss_streak >= down_after.max(1) {
-                    self.was_up = self.status == HostStatus::Up;
-                    self.status = HostStatus::Down;
-                    self.status_since = self.loss_streak_start;
-                    return Some(EventKind::Down);
-                }
-                None
+            Outcome::Lost(_) => HostStatus::Down,
+            Outcome::Refused => {
+                self.answered = true;
+                HostStatus::Refused
             }
+        };
+        match self.last_failure {
+            Some((last, _)) if sample.t - last > streak_break => self.end_streaks(),
+            Some((_, other)) if other != status => self.alike = Streak::default(),
+            _ => {}
         }
+        self.last_failure = Some((sample.t, status));
+        self.failures.add(sample.t);
+        self.alike.add(sample.t);
+
+        let down_after = down_after.max(1);
+        let refused = status == HostStatus::Refused;
+        if out {
+            if status == self.status || self.alike.count < down_after {
+                return None;
+            }
+            self.status = status;
+            self.status_since = self.alike.start;
+            return Some(EventKind::OutageChanged { refused });
+        }
+        if self.failures.count < down_after {
+            return None;
+        }
+        self.was_up = self.status == HostStatus::Up;
+        self.status = status;
+        self.status_since = self.failures.start;
+        self.outage_since = self.failures.start;
+        Some(if refused { EventKind::Refused } else { EventKind::Down })
+    }
+
+    /// What failed before says nothing about what fails next.
+    fn end_streaks(&mut self) {
+        self.failures = Streak::default();
+        self.alike = Streak::default();
+        self.last_failure = None;
     }
 }
 
@@ -227,6 +323,13 @@ impl Host {
 pub enum EventKind {
     /// Stopped answering. The event time is the first lost probe.
     Down,
+    /// Refuses connections to its port, which begins an outage as [`EventKind::Down`] does.
+    Refused,
+    /// Still out, but in the other way: the port refuses connections now where the host
+    /// didn't answer before, or the other way around.
+    OutageChanged {
+        refused: bool,
+    },
     /// Answering again after an outage.
     Up {
         outage_secs: f64,
@@ -270,6 +373,8 @@ pub struct Event {
     pub host_name: String,
     /// The host's [address](Host::address) when this was logged.
     pub host_address: String,
+    /// The port that's checked, if the host isn't pinged.
+    pub port: Option<u16>,
     pub kind: EventKind,
 }
 
@@ -297,6 +402,18 @@ impl State {
         self.hosts.iter_mut().find(|h| h.id == id)
     }
 
+    /// How often `host` is probed, as things are now. Ports are checked at the interval
+    /// too, but there's a least time between checks, and those that never answered
+    /// share a number of tries a second, so the more of them, the longer each waits.
+    pub fn interval_of(&self, host: &Host) -> Duration {
+        let interval = own_interval(&host.spec, self.settings.interval);
+        if !host.takes_turns() {
+            return interval;
+        }
+        let waiting = self.hosts.iter().filter(|h| h.takes_turns()).count();
+        interval.max(SILENT_PORT_GAP * waiting as u32)
+    }
+
     /// The alert `event` makes, if it's one for its host.
     fn alert_for(&self, event: &Event) -> Option<Alert> {
         let host = self.host(event.host)?;
@@ -304,7 +421,7 @@ impl State {
             return None;
         }
         let networks = match event.kind {
-            EventKind::Down | EventKind::Up { .. } if self.alerts.outages && host.was_up => None,
+            EventKind::Down | EventKind::Refused | EventKind::Up { .. } if self.alerts.outages && host.was_up => None,
             EventKind::ExitChanged { from, to } if self.alerts.switches => {
                 Some((self.networks.name(from), self.networks.name(to)))
             }
@@ -379,6 +496,8 @@ pub(crate) struct Shared {
     probes_out: AtomicUsize,
     /// Where every host's place in the interval is counted from.
     started: Instant,
+    /// Taken in turn by ports that never answered, with when the last turn was due.
+    port_turn: tokio::sync::Mutex<Instant>,
 }
 
 /// How one host's probes are going, for sharing out the slots.
@@ -413,6 +532,7 @@ impl Drop for ProbeSlot {
 
 impl Shared {
     pub(crate) fn new(settings: ProbeSettings) -> Self {
+        let started = Instant::now();
         Self {
             state: RwLock::new(State {
                 hosts: Vec::new(),
@@ -429,8 +549,29 @@ impl Shared {
             exit_turn: tokio::sync::Mutex::new(()),
             down_turn: tokio::sync::Mutex::new(()),
             probes_out: AtomicUsize::new(0),
-            started: Instant::now(),
+            started,
+            port_turn: tokio::sync::Mutex::new(started),
         }
+    }
+
+    /// Wait for a turn among the ports that never answered. They queue in order, and one
+    /// whose host is removed meanwhile leaves the queue.
+    async fn take_port_turn(&self) {
+        let mut last = self.port_turn.lock().await;
+        let due = *last + SILENT_PORT_GAP;
+        tokio::time::sleep_until(due).await;
+        // Timers run a little late: counting from when the turn was due keeps the rate.
+        let now = Instant::now();
+        *last = if now.duration_since(due) > SILENT_PORT_GAP {
+            now
+        } else {
+            due
+        };
+    }
+
+    /// Whether the host was ever heard from.
+    fn has_answered(&self, id: HostId) -> bool {
+        self.read().host(id).is_some_and(|host| host.answered)
     }
 
     /// Room for one more probe from `host`, or None when too many are out: queued
@@ -518,15 +659,7 @@ impl Shared {
         host.version += 1;
         if first_failure {
             host.status_since = now;
-            let host_name = host.name().to_string();
-            let host_address = host.address();
-            let event = Event {
-                at: now,
-                host: id,
-                host_name,
-                host_address,
-                kind: EventKind::ResolveFailed(error),
-            };
+            let event = host.event(now, EventKind::ResolveFailed(error));
             self.log(&mut state, event);
         }
         drop(state);
@@ -546,20 +679,16 @@ impl Shared {
         Some(seq)
     }
 
-    fn finish_probe(&self, id: HostId, seq: u64, reply: EchoReply, down_after: u32) {
+    fn finish_probe(&self, id: HostId, seq: u64, outcome: Outcome, down_after: u32) {
         let mut guard = self.write();
         let state = &mut *guard;
         let usual = state.alerts.limits;
-        let streak_break = (STREAK_BREAK_INTERVALS * state.settings.interval.as_secs_f64()).max(STREAK_BREAK_MIN_SECS);
-        let Some(host) = state.hosts.iter_mut().find(|h| h.id == id) else {
+        let Some(interval) = state.host(id).map(|host| state.interval_of(host)) else {
             return;
         };
-        let outcome = if reply.status.is_reply() {
-            Outcome::Reply {
-                rtt_ms: estimate_rtt_ms(&reply, self.overhead_ms()),
-            }
-        } else {
-            Outcome::Lost(reply.status)
+        let streak_break = (STREAK_BREAK_INTERVALS * interval.as_secs_f64()).max(STREAK_BREAK_MIN_SECS);
+        let Some(host) = state.host_mut(id) else {
+            return;
         };
         if !host.history.complete(seq, outcome) {
             return;
@@ -580,7 +709,7 @@ impl Shared {
                 match kind {
                     // The outage is the alert now. Once it's over, its lost pings don't
                     // count toward the loss.
-                    EventKind::Down => host.watch.reset(),
+                    EventKind::Down | EventKind::Refused => host.watch.reset(),
                     EventKind::Up { .. } => host.watch.restart(done),
                     _ => {}
                 }
@@ -589,23 +718,17 @@ impl Shared {
             // Loss is judged at replies, so a host that stops answering raises the
             // outage alert rather than a loss alert just before it.
             if host.status == HostStatus::Up
-                && !sample.is_lost()
+                && !sample.failed()
                 && let Some(limits) = limits
             {
                 kinds.extend(host.watch.judge(&host.history, done, limits));
             }
             for kind in kinds {
                 let at = match kind {
-                    EventKind::Down => host.status_since,
+                    EventKind::Down | EventKind::Refused | EventKind::OutageChanged { .. } => host.status_since,
                     _ => sample.t,
                 };
-                events.push(Event {
-                    at,
-                    host: id,
-                    host_name: host.name().to_string(),
-                    host_address: host.address(),
-                    kind,
-                });
+                events.push(host.event(at, kind));
             }
         }
         for event in events {
@@ -613,6 +736,25 @@ impl Shared {
         }
         drop(guard);
         self.notify();
+    }
+}
+
+/// How one ping ended.
+fn echo_outcome(reply: &EchoReply, overhead_ms: f64) -> Outcome {
+    if reply.status.is_reply() {
+        Outcome::Reply {
+            rtt_ms: estimate_rtt_ms(reply, overhead_ms),
+        }
+    } else {
+        Outcome::Lost(reply.status)
+    }
+}
+
+/// How often `spec` is probed at most: at the interval, but a port not too often.
+fn own_interval(spec: &TargetSpec, interval: Duration) -> Duration {
+    match spec.port {
+        Some(_) => interval.max(PORT_INTERVAL_MIN),
+        None => interval,
     }
 }
 
@@ -975,7 +1117,7 @@ impl Monitor {
         for host in &mut state.hosts {
             host.history.clear();
             host.next_to_process = host.history.next_seq();
-            host.loss_streak = 0;
+            host.end_streaks();
             host.watch.restart(host.next_to_process);
             host.exit_changes.clear();
             host.paths.clear();
@@ -996,8 +1138,8 @@ impl Drop for Monitor {
     }
 }
 
-/// Probe a host until it's removed. Its address is looked up first, unless it's `known`
-/// from before the host was removed and put back.
+/// Probe a host, or check its port, until it's removed. Its address is looked up first,
+/// unless it's `known` from before the host was removed and put back.
 async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Option<IpAddr>) {
     let mut settings = shared.settings_tx.subscribe();
 
@@ -1020,8 +1162,8 @@ async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Opti
             }
         },
     };
-    // Follow which network the traffic leaves through, for as long as this host is probed.
-    let _exit_watch = AbortOnDrop(tokio::spawn(exit::watch(shared.clone(), id, addr)));
+    // Follow which network the traffic leaves through, for as long as this host is pinged.
+    let _exit_watch = (spec.port.is_none()).then(|| AbortOnDrop(tokio::spawn(exit::watch(shared.clone(), id, addr))));
 
     // Hosts that don't answer get fewer slots.
     let probes = Arc::new(HostProbes::default());
@@ -1038,10 +1180,18 @@ async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Opti
             retry = None;
             continue;
         }
+        let interval = own_interval(&spec, s.interval);
         // The first probe goes at once. After it each host keeps a place of its own
         // in the interval, so a subnet's probes don't all go out in the same instant.
+        // A port isn't checked sooner to get there, but for a hair that rounding may take.
+        let least = match spec.port {
+            Some(_) => interval.saturating_sub(Duration::from_millis(1)),
+            None => interval / 2,
+        };
         let due = retry.unwrap_or_else(|| {
-            last_sent.map_or_else(Instant::now, |last| next_turn(shared.started, last, s.interval, id))
+            last_sent.map_or_else(Instant::now, |last| {
+                next_turn(shared.started, last, interval, least, id)
+            })
         });
         tokio::select! {
             _ = tokio::time::sleep_until(due) => {}
@@ -1052,10 +1202,24 @@ async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Opti
                 continue;
             }
         }
+        // A port that never answered waits for its turn among the others like it.
+        let takes_turns = spec.port.is_some() && !shared.has_answered(id);
+        if takes_turns {
+            tokio::select! {
+                _ = shared.take_port_turn() => {}
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
         // Keep a steady cadence, but after a long stall (laptop sleep) start fresh
         // instead of firing a burst of catch-up probes.
         let now = Instant::now();
-        last_sent = Some(if now.duration_since(due) > s.interval { now } else { due });
+        let late = takes_turns || now.duration_since(due) > interval;
+        last_sent = Some(if late { now } else { due });
         retry = None;
 
         let t = crate::now_secs();
@@ -1063,7 +1227,7 @@ async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Opti
         // interval): skip this one rather than queue it and fall behind.
         let Some(slot) = shared.take_slot(&probes) else {
             shared.write().probes_skipped_at = Some(t);
-            retry = Some(now + s.interval / SKIPPED_RETRY_DIVISOR);
+            retry = Some(now + interval / SKIPPED_RETRY_DIVISOR);
             continue;
         };
         let Some(seq) = shared.begin_probe(id, t) else {
@@ -1071,33 +1235,38 @@ async fn run_host(shared: Arc<Shared>, id: HostId, spec: TargetSpec, known: Opti
         };
         let task_shared = shared.clone();
         let task_probes = Arc::clone(&probes);
+        let (port, overhead_ms) = (spec.port, shared.overhead_ms());
         // A probe already sent runs to its end even if the host is removed:
         // Windows can't take it back, and finish_probe drops what it brings.
         tokio::spawn(async move {
             let probe = tokio::task::spawn_blocking(move || {
                 // The slot is given back once Windows returns, answered or not.
                 let _slot = slot;
-                icmp::echo(addr, s.timeout, s.ttl, s.payload_len)
+                match port {
+                    Some(port) => tcp::check(SocketAddr::new(addr, port), s.timeout),
+                    None => echo_outcome(&icmp::echo(addr, s.timeout, s.ttl, s.payload_len), overhead_ms),
+                }
             });
             // Every probe gets an outcome: the samples after it wait for this one.
-            let reply = probe.await.unwrap_or_else(|_| EchoReply::general_failure());
-            task_probes.answered.store(reply.status.is_reply(), Ordering::Relaxed);
-            task_shared.finish_probe(id, seq, reply, s.down_after);
+            let outcome = probe.await.unwrap_or(Outcome::Lost(icmp::GENERAL_FAILURE));
+            let answered = matches!(outcome, Outcome::Reply { .. } | Outcome::Refused);
+            task_probes.answered.store(answered, Ordering::Relaxed);
+            task_shared.finish_probe(id, seq, outcome, s.down_after);
         });
     }
 }
 
 /// When a host that last probed at `last` probes next: at its own place in the
-/// interval, between half an interval and one and a half after `last`. From then
+/// interval, at the `least` time after `last` or up to an interval later. From then
 /// on its turns are an interval apart.
-fn next_turn(started: Instant, last: Instant, interval: Duration, id: HostId) -> Instant {
+fn next_turn(started: Instant, last: Instant, interval: Duration, least: Duration, id: HostId) -> Instant {
     let interval_secs = interval.as_secs_f64();
     if interval_secs <= 0.0 {
         return last;
     }
     // Multiples of the golden ratio land evenly, however many hosts there are.
     let place = (id.0 as f64 * 0.618_033_988_749_895).fract() * interval_secs;
-    let earliest = (last + interval / 2).saturating_duration_since(started).as_secs_f64();
+    let earliest = (last + least).saturating_duration_since(started).as_secs_f64();
     let turns = ((earliest - place) / interval_secs).ceil();
     started + Duration::from_secs_f64((turns * interval_secs + place).max(0.0))
 }
@@ -1112,8 +1281,8 @@ impl Drop for AbortOnDrop {
 }
 
 async fn resolve(spec: &TargetSpec) -> Result<IpAddr, String> {
-    // A range or block left as typed would only fail as a name, less helpfully.
-    if let Some(problem) = crate::target::range_problem(&spec.host) {
+    // A range, block or port left as typed would only fail as a name, less helpfully.
+    if let Some(problem) = target::problem(&spec.host) {
         return Err(problem);
     }
     let host = spec.host.trim_start_matches('[').trim_end_matches(']').to_string();
@@ -1162,12 +1331,10 @@ mod tests {
     use crate::alerts::Limits;
     use crate::icmp::EchoStatus;
 
-    fn reply(status: EchoStatus) -> EchoReply {
-        EchoReply {
-            status,
-            from: None,
-            elapsed_ms: 5.0,
-            windows_ms: 5,
+    fn reply(status: EchoStatus) -> Outcome {
+        match status {
+            EchoStatus::Reply => Outcome::Reply { rtt_ms: 5.0 },
+            lost => Outcome::Lost(lost),
         }
     }
 
@@ -1194,6 +1361,11 @@ mod tests {
         assert_eq!(
             resolve_text("10.0.0.0/16").await,
             Err("Too many addresses: the biggest block is a /24".to_string())
+        );
+        assert_eq!(resolve_text("[::1]:443").await, Ok("::1".parse().unwrap()));
+        assert_eq!(
+            resolve_text("127.0.0.1:https").await,
+            Err("A port is a number from 1 to 65535".to_string())
         );
     }
 
@@ -1300,14 +1472,14 @@ mod tests {
         let mut places = Vec::new();
         for id in 1..=254 {
             let first = started + Duration::from_millis(100);
-            let second = next_turn(started, first, interval, HostId(id));
+            let second = next_turn(started, first, interval, interval / 2, HostId(id));
             let gap = secs(second) - secs(first);
             assert!(
                 (0.5..=1.5).contains(&gap),
                 "host {id} waits {gap} s for its second ping"
             );
             // From then on, exactly an interval apart.
-            let third = next_turn(started, second, interval, HostId(id));
+            let third = next_turn(started, second, interval, interval / 2, HostId(id));
             assert!((secs(third) - secs(second) - 1.0).abs() < 1e-6);
             places.push(secs(second).fract());
         }
@@ -1608,7 +1780,7 @@ mod tests {
         let ids_now: Vec<HostId> = state.hosts[..4].iter().map(|h| h.id).collect();
         assert_eq!(ids_now, ids);
         assert_eq!(
-            (state.hosts[1].name(), state.hosts[1].alerts),
+            (&*state.hosts[1].name(), state.hosts[1].alerts),
             ("Printer", HostAlerts::Off)
         );
         assert_eq!(
@@ -1700,11 +1872,223 @@ mod tests {
                 host: id,
                 host_name: "host".into(),
                 host_address: "10.0.0.1".into(),
+                port: None,
                 kind: EventKind::Down,
             });
         }
         let times: Vec<f64> = state.events.iter().map(|e| e.at).collect();
         assert_eq!(times, [1.0, 3.0, 5.0, 5.0]);
+    }
+
+    const OPEN: Outcome = Outcome::Reply { rtt_ms: 1.0 };
+    const SILENT: Outcome = Outcome::Lost(EchoStatus::TimedOut);
+    const REFUSED: Outcome = Outcome::Refused;
+
+    fn shared_with_port() -> (Shared, HostId) {
+        let (shared, id) = shared_with_host();
+        let mut state = shared.write();
+        state.hosts[0].spec = crate::parse_targets("10.0.0.1:443").remove(0);
+        state.hosts[0].addr = Some(IpAddr::from([10, 0, 0, 1]));
+        drop(state);
+        (shared, id)
+    }
+
+    /// Checks a port every two seconds from `t0` on, with these outcomes.
+    fn check_all(shared: &Shared, id: HostId, t0: f64, outcomes: impl IntoIterator<Item = Outcome>) {
+        for (i, outcome) in outcomes.into_iter().enumerate() {
+            let seq = shared.begin_probe(id, t0 + 2.0 * i as f64).unwrap();
+            shared.finish_probe(id, seq, outcome, 3);
+        }
+    }
+
+    #[test]
+    fn a_restart_seen_at_a_port_is_one_outage_with_each_change_logged() {
+        let (shared, id) = shared_with_port();
+        let heard = listen(&shared);
+        // The service stops, the server goes away and comes back, and then the service does.
+        let restart = [OPEN; 2]
+            .into_iter()
+            .chain([REFUSED; 3])
+            .chain([SILENT; 4])
+            .chain([REFUSED; 5]);
+        check_all(&shared, id, 0.0, restart);
+        {
+            let state = shared.read();
+            let host = &state.hosts[0];
+            assert_eq!((host.status, host.status_since), (HostStatus::Refused, 18.0));
+        }
+        check_all(&shared, id, 28.0, [OPEN]);
+        assert_eq!(
+            logged(&shared),
+            [
+                (4.0, EventKind::Refused),
+                (10.0, EventKind::OutageChanged { refused: false }),
+                (18.0, EventKind::OutageChanged { refused: true }),
+                (28.0, EventKind::Up { outage_secs: 24.0 })
+            ]
+        );
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [EventKind::Refused, EventKind::Up { outage_secs: 24.0 }],
+            "one alert when it closes, and one when it's open again"
+        );
+        let state = shared.read();
+        assert_eq!(state.events[0].host_address, "10.0.0.1:443");
+        assert_eq!(state.events[0].port, Some(443));
+    }
+
+    #[test]
+    fn a_port_is_out_after_three_failures_alike_or_not() {
+        let (shared, id) = shared_with_port();
+        // A busy service can refuse one connection.
+        check_all(&shared, id, 0.0, [OPEN, REFUSED, REFUSED, OPEN]);
+        assert!(logged(&shared).is_empty());
+        check_all(&shared, id, 8.0, [REFUSED, SILENT, SILENT]);
+        assert_eq!(logged(&shared), [(8.0, EventKind::Down)]);
+        // One refusal among checks without an answer doesn't change what's wrong.
+        check_all(&shared, id, 14.0, [REFUSED, SILENT, REFUSED, REFUSED, SILENT]);
+        assert_eq!(logged(&shared).len(), 1);
+        assert_eq!(shared.read().hosts[0].status, HostStatus::Down);
+    }
+
+    #[test]
+    fn a_host_that_refused_was_heard_from() {
+        let (shared, id) = shared_with_port();
+        let heard = listen(&shared);
+        check_all(&shared, id, 0.0, [SILENT; 3]);
+        assert!(shared.read().hosts[0].never_answered());
+        check_all(&shared, id, 6.0, [REFUSED; 3]);
+        assert_eq!(shared.read().hosts[0].status, HostStatus::Refused);
+        check_all(&shared, id, 12.0, [SILENT; 3]);
+        let state = shared.read();
+        assert_eq!(state.hosts[0].status, HostStatus::Down);
+        assert!(!state.hosts[0].never_answered(), "someone is there");
+        drop(state);
+        // The port was never open, so nothing here is an alert.
+        check_all(&shared, id, 18.0, [OPEN]);
+        assert!(heard.lock().unwrap().is_empty(), "{:?}", heard.lock().unwrap());
+    }
+
+    #[test]
+    fn refused_connections_count_toward_the_loss_limit() {
+        let (shared, id) = shared_with_port();
+        shared.write().alerts.limits = Limits {
+            pings: 5,
+            loss_pct: Some(40.0),
+            slow_ms: None,
+        };
+        check_all(&shared, id, 0.0, [OPEN, OPEN, REFUSED, SILENT, OPEN]);
+        let loss = EventKind::Loss {
+            lost: 2,
+            pings: 5,
+            limit_pct: 40.0,
+        };
+        assert_eq!(logged(&shared), [(8.0, loss)]);
+    }
+
+    #[test]
+    fn ports_are_checked_less_often_and_silent_ones_share_their_turns() {
+        let (monitor, _) = monitor_with(&["10.0.0.1"]);
+        for spec in crate::parse_targets("10.0.0.0/24:443") {
+            monitor.add_for_test(spec);
+        }
+        monitor.edit_for_test(|state| {
+            for host in &mut state.hosts {
+                host.addr = host.spec.host.parse().ok();
+            }
+            state.hosts[1].answered = true;
+        });
+        let secs = |index: usize| {
+            let state = monitor.read();
+            state.interval_of(&state.hosts[index]).as_secs_f64()
+        };
+        assert_eq!(secs(0), 1.0, "a ping keeps the interval");
+        assert_eq!(secs(1), 2.0, "a port that answered is checked every 2 s");
+        assert_eq!(secs(2), 253.0 * 0.05, "the rest share 20 tries a second");
+        monitor.update_settings(|s| s.interval = Duration::from_secs(30));
+        assert_eq!((secs(0), secs(1), secs(2)), (30.0, 30.0, 30.0));
+    }
+
+    #[test]
+    fn silent_ports_still_count_as_down_when_their_turns_are_far_apart() {
+        let (monitor, _) = monitor_with(&[]);
+        for spec in crate::parse_targets("10.0.0.0/24:443, 10.0.1.0/24:443") {
+            monitor.add_for_test(spec);
+        }
+        monitor.edit_for_test(|state| {
+            for host in &mut state.hosts {
+                host.addr = host.spec.host.parse().ok();
+            }
+        });
+        let id = monitor.read().hosts[0].id;
+        for turn in 0..3 {
+            let seq = monitor.shared.begin_probe(id, f64::from(turn) * 25.4).unwrap();
+            monitor.shared.finish_probe(id, seq, SILENT, 3);
+        }
+        assert!(monitor.read().hosts[0].never_answered());
+    }
+
+    #[tokio::test]
+    async fn turns_of_silent_ports_keep_their_distance() {
+        let shared = Arc::new(Shared::new(ProbeSettings::default()));
+        let turns: Vec<_> = (0..20)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move { shared.take_port_turn().await })
+            })
+            .collect();
+        for turn in turns {
+            turn.await.unwrap();
+        }
+        let took = shared.started.elapsed();
+        assert!(took >= SILENT_PORT_GAP * 20, "{took:?}");
+    }
+
+    #[test]
+    fn a_ports_next_check_never_comes_early() {
+        let started = Instant::now();
+        let interval = PORT_INTERVAL_MIN;
+        let least = interval - Duration::from_millis(1);
+        for id in 1..=254 {
+            let first = started + Duration::from_millis(50 * id);
+            let second = next_turn(started, first, interval, least, HostId(id));
+            let gap = second - first;
+            assert!(gap >= least && gap <= interval * 2, "{gap:?}");
+            let third = next_turn(started, second, interval, least, HostId(id));
+            assert!((third - second).abs_diff(interval) < Duration::from_micros(1));
+        }
+    }
+
+    /// A service on loopback stops and starts again, as a monitor sees it.
+    #[test]
+    fn a_port_opens_and_closes_with_its_service() {
+        let monitor = Monitor::new(ProbeSettings {
+            down_after: 1,
+            network_lookups: false,
+            ..ProbeSettings::default()
+        });
+        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dest = service.local_addr().unwrap();
+        let id = monitor.add(crate::parse_targets(&dest.to_string()).remove(0));
+        let wait_for = |status: HostStatus| {
+            for _ in 0..500 {
+                if monitor.read().host(id).unwrap().status == status {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the port isn't {status:?}");
+        };
+        wait_for(HostStatus::Up);
+        drop(service);
+        wait_for(HostStatus::Refused);
+        let _service = std::net::TcpListener::bind(dest).unwrap();
+        wait_for(HostStatus::Up);
+        let kinds: Vec<_> = monitor.read().events.iter().map(|e| e.kind.clone()).collect();
+        assert!(
+            matches!(kinds[..], [EventKind::Refused, EventKind::Up { .. }]),
+            "{kinds:?}"
+        );
     }
 
     #[test]

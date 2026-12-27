@@ -50,8 +50,11 @@ pub fn show(ui: &mut Ui, state: &State, clock: &Clock, p: &Palette) {
 
 /// What a crossed limit, or the end of one, means in full: for a row's tooltip and
 /// for notifications.
-pub fn limit_detail(kind: &EventKind) -> Option<String> {
-    Some(match *kind {
+pub fn limit_detail(event: &Event) -> Option<String> {
+    if event.port.is_some() {
+        return port_limit_detail(&event.kind);
+    }
+    Some(match event.kind {
         EventKind::Loss { lost, pings, limit_pct } => format!(
             "{lost} of the last {pings} pings got no reply. The limit is {}.",
             format::percent(limit_pct)
@@ -79,6 +82,34 @@ pub fn limit_detail(kind: &EventKind) -> Option<String> {
     })
 }
 
+/// The same for a port, which is checked rather than pinged.
+fn port_limit_detail(kind: &EventKind) -> Option<String> {
+    Some(match *kind {
+        EventKind::Loss { lost, pings, limit_pct } => format!(
+            "{lost} of the last {pings} checks failed. The limit is {}.",
+            format::percent(limit_pct)
+        ),
+        EventKind::LossEnded { limit_pct, pings } => format!(
+            "Failed checks have stayed under {} for {pings} checks.",
+            format::percent(limit_pct)
+        ),
+        EventKind::Slow {
+            avg_ms,
+            pings,
+            limit_ms,
+        } => format!(
+            "Connecting took {} on average over the last {pings} checks. The limit is {}.",
+            format::ms_unit(avg_ms),
+            format::ms_unit(limit_ms)
+        ),
+        EventKind::SlowEnded { limit_ms, pings } => format!(
+            "Connecting has taken {} or less on average for {pings} checks.",
+            format::ms_unit(limit_ms)
+        ),
+        _ => return None,
+    })
+}
+
 /// The mark at the start of a row.
 enum Mark {
     Status(HostStatus),
@@ -88,8 +119,21 @@ enum Mark {
 
 fn event_row(ui: &mut Ui, event: &Event, networks: &Networks, separator: bool, clock: &Clock, p: &Palette) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    let port = event.port.is_some();
     let (mark, message) = match &event.kind {
         EventKind::Down => (Mark::Status(HostStatus::Down), "Stopped answering".to_string()),
+        EventKind::Refused => (Mark::Status(HostStatus::Refused), "Refusing connections".to_string()),
+        EventKind::OutageChanged { refused: true } => (
+            Mark::Status(HostStatus::Refused),
+            "Now refusing connections".to_string(),
+        ),
+        EventKind::OutageChanged { refused: false } => {
+            (Mark::Status(HostStatus::Down), "Now not answering".to_string())
+        }
+        EventKind::Up { outage_secs } if port => (
+            Mark::Status(HostStatus::Up),
+            format!("Open again after {}", format::duration(*outage_secs)),
+        ),
         EventKind::Up { outage_secs } => (
             Mark::Status(HostStatus::Up),
             format!("Answering again after {}", format::duration(*outage_secs)),
@@ -102,9 +146,16 @@ fn event_row(ui: &mut Ui, event: &Event, networks: &Networks, separator: bool, c
             Mark::Switch,
             format!("Now leaves via {} (was {})", networks.name(*to), networks.name(*from)),
         ),
+        EventKind::Loss { lost, pings, .. } if port => {
+            (Mark::Limit, format!("Failing: {lost} of the last {pings} checks"))
+        }
         EventKind::Loss { lost, pings, .. } => (
             Mark::Limit,
             format!("Losing pings: {lost} of the last {pings} got no reply"),
+        ),
+        EventKind::LossEnded { limit_pct, .. } if port => (
+            Mark::Status(HostStatus::Up),
+            format!("Failed checks back under {}", format::percent(*limit_pct)),
         ),
         EventKind::LossEnded { limit_pct, .. } => (
             Mark::Status(HostStatus::Up),
@@ -112,7 +163,15 @@ fn event_row(ui: &mut Ui, event: &Event, networks: &Networks, separator: bool, c
         ),
         EventKind::Slow { avg_ms, pings, .. } => (
             Mark::Limit,
-            format!("Slow: {} on average over {pings} pings", format::ms_unit(*avg_ms)),
+            format!(
+                "Slow: {} on average over {pings} {}",
+                format::ms_unit(*avg_ms),
+                if port { "checks" } else { "pings" }
+            ),
+        ),
+        EventKind::SlowEnded { limit_ms, .. } if port => (
+            Mark::Status(HostStatus::Up),
+            format!("Connect times back to {} or less", format::ms_unit(*limit_ms)),
         ),
         EventKind::SlowEnded { limit_ms, .. } => (
             Mark::Status(HostStatus::Up),
@@ -136,7 +195,7 @@ fn event_row(ui: &mut Ui, event: &Event, networks: &Networks, separator: bool, c
             networks.name(from),
             networks.name(to)
         ));
-    } else if let Some(detail) = limit_detail(&event.kind) {
+    } else if let Some(detail) = limit_detail(event) {
         response.on_hover_text(detail);
     }
 

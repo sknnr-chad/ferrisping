@@ -9,6 +9,9 @@
 //! its own, to show where its route stops; that's only if it answered before the
 //! outage, so the unused addresses of a subnet get none.
 //!
+//! Lanes that check a port get no rounds at all: many of their hosts don't answer
+//! pings, and each of those would hold up the queue for a whole timeout.
+//!
 //! Each round's routers and round trips also go into the host's
 //! [`Paths`](crate::Paths), to show which way its traffic went at any time in the
 //! last day.
@@ -24,7 +27,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::engine::{Event, EventKind, HostId, HostStatus, ProbeSettings, Shared, estimate_rtt_ms};
+use crate::engine::{EventKind, HostId, HostStatus, ProbeSettings, Shared, estimate_rtt_ms};
 use crate::icmp::{self, EchoStatus};
 use crate::network::{self, Owner};
 use crate::now_secs;
@@ -374,16 +377,11 @@ fn update(shared: &Shared, id: HostId, tracker: &mut Tracker, seen: Seen, now: f
         if host.exit_changes.len() > MAX_CHANGES {
             host.exit_changes.remove(0);
         }
-        let event = Event {
-            at: change.at,
-            host: id,
-            host_name: host.name().to_string(),
-            host_address: host.address(),
-            kind: EventKind::ExitChanged {
-                from: change.from,
-                to: change.to,
-            },
+        let kind = EventKind::ExitChanged {
+            from: change.from,
+            to: change.to,
         };
+        let event = host.event(change.at, kind);
         shared.log(state, event);
     }
     drop(guard);

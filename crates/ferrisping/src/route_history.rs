@@ -129,7 +129,7 @@ pub fn show(
                 }
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     out.missing_height = if spans.is_empty() {
-                        empty(ui, owners, p)
+                        empty(ui, host, owners, p)
                     } else {
                         table(ui, view, host, &spans, &labels, owners, clock, p, &mut out.actions)
                     };
@@ -249,8 +249,13 @@ fn summary(view: &RouteHistory, spans: &[PathSpan<'_>]) -> String {
 
 /// Why there's nothing to show. Returns how much room is to spare, as a negative
 /// missing height.
-fn empty(ui: &mut Ui, owners: Owners<'_>, p: &Palette) -> f32 {
-    let text = if owners.lookups {
+fn empty(ui: &mut Ui, host: &Host, owners: Owners<'_>, p: &Palette) -> f32 {
+    let text = if host.spec.port.is_some() {
+        format!(
+            "Routes aren't checked for a port. Add {} without the port as well, and its routes are kept there.",
+            host.spec.host
+        )
+    } else if owners.lookups {
         format!(
             "No route checks in this stretch of time. Each host's route is checked every {}, or every {} \
              while it's down after answering, and kept for a day.",

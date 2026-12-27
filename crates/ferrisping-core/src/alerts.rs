@@ -4,7 +4,8 @@
 //! Loss and round trips are judged over a host's last few pings at each reply,
 //! right after the up/down logic, so alerts work whether or not anything is drawn.
 //! A host that stops answering raises an outage alert, not a loss alert, and its
-//! outage doesn't count toward its loss once it's back. Crossing a limit is logged
+//! outage doesn't count toward its loss once it's back. For a port, a refused
+//! connection counts as a lost ping does. Crossing a limit is logged
 //! as an event, like an outage, and the hook set with
 //! [`crate::Monitor::set_on_alert`] hears about every alert as it's logged.
 
@@ -35,7 +36,8 @@ impl Default for Limits {
 /// Which events are alerts, for every host without alerts of its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AlertSettings {
-    /// A host stopping answering, and answering again.
+    /// A host stopping answering, and answering again. For a port, that's no longer
+    /// accepting connections, and accepting them again.
     pub outages: bool,
     /// Traffic to a host switching to another network.
     pub switches: bool,
@@ -165,7 +167,7 @@ impl Watch {
                     replies += 1;
                     total_ms += f64::from(rtt_ms);
                 }
-                Some(Outcome::Lost(_)) => lost += 1,
+                Some(Outcome::Lost(_) | Outcome::Refused) => lost += 1,
                 // Trimmed away or cleared: too little left to judge.
                 Some(Outcome::Pending) | None => return kinds,
             }

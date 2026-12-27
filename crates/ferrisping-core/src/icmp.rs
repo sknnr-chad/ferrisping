@@ -35,6 +35,10 @@ impl EchoStatus {
                 11009 => "Packet too big".into(),
                 11018 => "Bad destination".into(),
                 11050 => "General failure".into(),
+                // From connecting to a port. Security software on this computer can
+                // refuse to let a connection out.
+                10013 => "Blocked on this PC".into(),
+                10055 => "Out of ports on this PC".into(),
                 _ => format!("Error {code}"),
             },
         }
@@ -71,12 +75,14 @@ const IP_DEST_UNREACHABLE: u32 = 11040;
 const IP_TIME_EXCEEDED: u32 = 11041;
 const IP_GENERAL_FAILURE: u32 = 11050;
 
+/// A probe whose worker stopped before Windows answered (a bug, or shutting down).
+/// It counts as failed, so it doesn't hold up the samples after it.
+pub(crate) const GENERAL_FAILURE: EchoStatus = EchoStatus::Failed(IP_GENERAL_FAILURE);
+
 impl EchoReply {
-    /// A probe whose worker stopped before Windows answered (a bug, or shutting
-    /// down). It counts as failed, so it doesn't hold up the samples after it.
     pub(crate) fn general_failure() -> Self {
         EchoReply {
-            status: EchoStatus::Failed(IP_GENERAL_FAILURE),
+            status: GENERAL_FAILURE,
             from: None,
             elapsed_ms: 0.0,
             windows_ms: 0,
@@ -284,6 +290,6 @@ mod tests {
         assert_eq!(classify(IP_DEST_HOST_UNREACHABLE), EchoStatus::Unreachable);
         assert_eq!(classify(IP_DEST_UNREACHABLE), EchoStatus::Unreachable);
         assert_eq!(classify(11009), EchoStatus::Failed(11009));
-        assert_eq!(EchoReply::general_failure().status.label(), "General failure");
+        assert_eq!(GENERAL_FAILURE.label(), "General failure");
     }
 }
