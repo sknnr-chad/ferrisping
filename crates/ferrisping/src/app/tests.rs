@@ -328,6 +328,7 @@ fn swept_subnet(harness: &Harness<'_, FerrisPingApp>, count: u8) {
                 host: host.id,
                 host_name: host.name().to_string(),
                 host_address: host.address(),
+                port: host.spec.port,
                 kind: EventKind::Down,
             });
         }
@@ -993,6 +994,7 @@ fn a_switch_to_another_isp_is_logged() {
             host: host.id,
             host_name: host.name().to_string(),
             host_address: host.address(),
+            port: host.spec.port,
             kind: EventKind::ExitChanged { from: 3356, to: 7922 },
         };
         state.events.push(event);
@@ -1098,6 +1100,7 @@ fn a_name_shows_its_address_beside_it() {
             host: host.id,
             host_name: host.name().to_string(),
             host_address: host.address(),
+            port: host.spec.port,
             kind: EventKind::Down,
         };
         state.events.push(event);
@@ -2118,6 +2121,7 @@ fn crossed_limits_are_logged_in_events() {
             host: host.id,
             host_name: host.name().to_string(),
             host_address: host.address(),
+            port: host.spec.port,
             kind: EventKind::Loss {
                 lost: 4,
                 pings: 30,
@@ -2132,6 +2136,217 @@ fn crossed_limits_are_logged_in_events() {
             .query_by_label_contains("Losing pings: 4 of the last 30 got no reply")
             .is_some()
     );
+}
+
+/// Made-up lanes on documentation addresses that are never probed: two web servers with
+/// their ports, a port that doesn't answer and a database. Server 2 restarts: it's
+/// back, and its web service isn't yet.
+fn ports_during_a_restart(harness: &Harness<'_, FerrisPingApp>) {
+    // Seconds ago: the service stopped, the server went away, and it came back.
+    const STOPPED: f64 = 160.0;
+    const AWAY: f64 = 130.0;
+    const BACK: f64 = 60.0;
+    let hosts = [
+        ("192.0.2.21 web-01", 0.5, 0.2),
+        ("192.0.2.21:443 web-01 HTTPS", 0.9, 0.3),
+        ("192.0.2.22 web-02", 0.5, 0.2),
+        ("192.0.2.22:443 web-02 HTTPS", 0.9, 0.3),
+        ("198.51.100.30:3389 Remote desktop", 21.0, 3.0),
+        ("192.0.2.40:5432", 0.8, 0.3),
+    ];
+    let monitor = &harness.state().monitor;
+    for (input, ..) in hosts {
+        monitor.add_for_test(parse_targets(input).remove(0));
+    }
+    let now = now_secs();
+    let silent = Outcome::Lost(EchoStatus::TimedOut);
+    monitor.edit_for_test(|state| {
+        let mut events = Vec::new();
+        for (i, (host, &(_, base_ms, spread_ms))) in state.hosts.iter_mut().zip(&hosts).enumerate() {
+            host.addr = host.spec.host.parse().ok();
+            let mut jitter = Jitter::new(i as u64 + 91, base_ms, spread_ms);
+            let every = if host.spec.port.is_some() { 2 } else { 1 };
+            for ago in (0..5 * 60).rev().step_by(every) {
+                let ago = f64::from(ago) + 0.5;
+                let away = ago <= AWAY && ago > BACK;
+                let outcome = match i {
+                    2 | 3 if away => silent,
+                    3 if ago <= STOPPED => Outcome::Refused,
+                    4 if ago <= 45.0 => silent,
+                    _ => Outcome::Reply {
+                        rtt_ms: jitter.next_ms(),
+                    },
+                };
+                let seq = host.history.push_pending(now - ago);
+                host.history.complete(seq, outcome);
+            }
+            host.version += 1;
+            (host.status, host.status_since) = (HostStatus::Up, now - 3.0 * 3600.0);
+            match i {
+                2 => {
+                    host.status_since = now - BACK;
+                    events.push(host.event(now - AWAY, EventKind::Down));
+                    let outage_secs = AWAY - BACK;
+                    events.push(host.event(now - BACK, EventKind::Up { outage_secs }));
+                }
+                3 => {
+                    host.refuse_for_test(now - BACK);
+                    events.push(host.event(now - STOPPED, EventKind::Refused));
+                    events.push(host.event(now - AWAY, EventKind::OutageChanged { refused: false }));
+                    events.push(host.event(now - BACK, EventKind::OutageChanged { refused: true }));
+                }
+                4 => {
+                    host.go_down_for_test(now - 45.0);
+                    events.push(host.event(now - 45.0, EventKind::Down));
+                }
+                _ => {}
+            }
+        }
+        events.sort_by(|a, b| a.at.total_cmp(&b.at));
+        state.events.extend(events);
+    });
+}
+
+#[test]
+fn a_port_typed_into_the_box_is_checked_and_shown_open() {
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dest = service.local_addr().unwrap().to_string();
+    let mut harness = app("");
+    harness.get_by_role(Role::TextInput).click();
+    harness.run_steps(2);
+    harness.get_by_role(Role::TextInput).type_text(&dest);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(3);
+    wait_for(&mut harness, "the port to be open", |h| {
+        h.query_by_label_contains("Open ").is_some()
+    });
+    lane_name(&harness, &dest);
+    assert_eq!(saved_by(&mut harness).hosts, [dest]);
+}
+
+#[test]
+fn ports_say_open_refused_or_down() {
+    let mut harness = app("");
+    ports_during_a_restart(&harness);
+    harness.run_steps(3);
+    harness.get_by_label_contains("6 hosts  ·  4 up  ·  1 refused  ·  1 down");
+    for status in ["Open 3h", "Refused 1m", "Down 45s", "Up 3h"] {
+        assert!(harness.query_all_by_label_contains(status).count() > 0, "{status}");
+    }
+    assert!(beside(&harness, "web-02 HTTPS", "192.0.2.22:443"));
+    for event in ["Refusing connections", "Now not answering", "Now refusing connections"] {
+        assert!(harness.query_by_label_contains(event).is_some(), "{event}");
+    }
+    // Refused checks count as failed ones: the port's numbers say so.
+    assert!(harness.query_all_by_label("Failed").count() > 0);
+    assert!(harness.query_all_by_label("Loss").count() > 0, "pings are still lost");
+}
+
+#[test]
+fn a_host_that_refused_stays_when_the_silent_ones_go() {
+    let mut harness = app("");
+    let monitor = &harness.state().monitor;
+    for spec in parse_targets("192.0.2.1-5:3389") {
+        monitor.add_for_test(spec);
+    }
+    let now = now_secs();
+    monitor.edit_for_test(|state| {
+        for host in &mut state.hosts {
+            host.addr = host.spec.host.parse().ok();
+            (host.status, host.status_since) = (HostStatus::Down, now - 15.0);
+        }
+        state.hosts[2].refuse_for_test(now - 15.0);
+    });
+    harness.run_steps(2);
+    harness.get_by_label("Remove 4 that never answered").click();
+    harness.run_steps(2);
+    assert_eq!(hosts(&harness), ["192.0.2.3"]);
+}
+
+#[test]
+fn hosts_saved_before_ports_load_as_they_were_beside_ones_with_a_port() {
+    let saved = [
+        "127.0.0.1",
+        "127.0.0.2 Office edge",
+        "ipv6:::1 Loopback",
+        "127.0.0.1:9 Web",
+        "[::1]:9",
+    ];
+    let mut harness = app_saved(Args::default(), window::SIZE, saved_hosts(&saved));
+    let ports: Vec<Option<u16>> = {
+        let state = harness.state().monitor.read();
+        state.hosts.iter().map(|h| h.spec.port).collect()
+    };
+    assert_eq!(ports, [None, None, None, Some(9), Some(9)]);
+    assert_eq!(saved_by(&mut harness).hosts, saved);
+}
+
+#[test]
+fn a_ports_alerts_and_routes_are_worded_for_ports() {
+    let mut harness = app("");
+    ports_during_a_restart(&harness);
+    harness.run_steps(3);
+    let lane = lane_name(&harness, "web-01 HTTPS").center();
+    click_at(&harness, lane, PointerButton::Secondary);
+    harness.run_steps(2);
+    harness.get_by_label("Copy 192.0.2.21:443");
+    harness.get_by_label("Alerts…").click();
+    harness.run_steps(4);
+    harness.get_by_label("Limits of its own").click();
+    harness.run_steps(2);
+    harness.get_by_label("Failed checks reach");
+    harness.get_by_label("Connecting takes longer on average than");
+    // 30 checks, two seconds apart.
+    assert!(harness.query_by_label_contains("checks (1m").is_some());
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    let now = now_secs();
+    let port = harness.state().monitor.read().hosts[1].id;
+    harness.state_mut().routes_seen = Some(RouteHistory::new(port, now - 60.0, now));
+    harness.run_steps(3);
+    assert!(
+        harness
+            .query_by_label_contains("Routes aren't checked for a port. Add 192.0.2.21 without the port")
+            .is_some()
+    );
+}
+
+/// Renders lanes that check ports, and what their dialogs say:
+/// `FERRISPING_RENDER_DIR=<dir> cargo test -p ferrisping -- --ignored render_ports`
+#[test]
+#[ignore = "writes images; run by hand"]
+fn render_ports() {
+    let dir = std::path::PathBuf::from(std::env::var("FERRISPING_RENDER_DIR").expect("set FERRISPING_RENDER_DIR"));
+    for (theme, size) in [
+        (ThemeChoice::Dark, window::SIZE),
+        (ThemeChoice::Light, window::SIZE),
+        (ThemeChoice::Dark, window::MIN_SIZE),
+    ] {
+        let mut harness = screenshot_app(theme, 5 * 60, size);
+        ports_during_a_restart(&harness);
+        let save = |harness: &mut Harness<'_, FerrisPingApp>, what: &str| {
+            harness.run_steps(3);
+            let file = format!("ports-{}-{}-{what}.png", theme.label(), size.x);
+            harness.render().unwrap().save(dir.join(file)).unwrap();
+        };
+        save(&mut harness, "1-lanes");
+        if size == window::MIN_SIZE {
+            continue;
+        }
+        let lane = lane_name(&harness, "web-02 HTTPS");
+        harness.hover_at(pos2(size.x * 0.62, lane.center().y + 12.0));
+        save(&mut harness, "2-hover");
+        click_at(&harness, lane.center(), PointerButton::Secondary);
+        harness.run_steps(2);
+        harness.get_by_label("Alerts…").click();
+        harness.run_steps(3);
+        harness.get_by_label("Limits of its own").click();
+        save(&mut harness, "3-alerts");
+    }
+    let mut harness = first_run();
+    harness.run_steps(2);
+    harness.render().unwrap().save(dir.join("ports-notice.png")).unwrap();
 }
 
 /// Renders a few states to PNG files for a visual check:
@@ -2336,6 +2551,7 @@ fn render_switch() {
             host: host.id,
             host_name: host.name().to_string(),
             host_address: host.address(),
+            port: host.spec.port,
             kind: EventKind::ExitChanged { from: 3356, to: 7922 },
         };
         state.events.push(event);
@@ -2576,6 +2792,7 @@ fn made_up_lanes(harness: &Harness<'_, FerrisPingApp>, count: usize, answering: 
                         host: host.id,
                         host_name: host.name().to_string(),
                         host_address: host.address(),
+                        port: host.spec.port,
                         kind,
                     });
                 }
@@ -2758,6 +2975,7 @@ fn rolling_update(harness: &Harness<'_, FerrisPingApp>) {
                     host: host.id,
                     host_name: host.name().to_string(),
                     host_address: host.address(),
+                    port: host.spec.port,
                     kind,
                 };
                 events.push(event(now - went, EventKind::Down));

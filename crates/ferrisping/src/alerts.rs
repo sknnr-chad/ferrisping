@@ -179,7 +179,8 @@ impl AlertsDialog {
                 "A host stops answering, and when it answers again",
             )
             .on_hover_text(
-                "A host that has never answered, like an unused address in a subnet, is only logged in Events",
+                "For a port, that's when it stops accepting connections, and when it's open again. A host that \
+                 has never answered, like an unused address in a subnet, is only logged in Events.",
             );
             ui.add_enabled(
                 lookups,
@@ -192,7 +193,7 @@ impl AlertsDialog {
                 "Switches are found only while routes are checked. Turn on \"Check routes and look up \
                  networks\" under More options.",
             );
-            limit_rows(ui, &mut choices.limits, interval);
+            limit_rows(ui, &mut choices.limits, interval, false);
             ui.add_space(4.0);
             ui.label(
                 RichText::new("A host can have limits of its own: right-click it, then Alerts…")
@@ -234,6 +235,8 @@ pub struct HostAlertsDialog {
     name: String,
     /// The host's address, when it isn't its name.
     address: Option<String>,
+    /// A port is checked, rather than the host pinged.
+    port: bool,
     pick: Pick,
     /// Its own limits, starting from the usual ones.
     limits: LimitChoices,
@@ -250,7 +253,8 @@ impl HostAlertsDialog {
             host: host.id,
             name: host.name().to_string(),
             // As the lane shows it beside the name.
-            address: Some(host.address()).filter(|address| address != host.name()),
+            address: Some(host.address()).filter(|address| *address != host.name()),
+            port: host.spec.port.is_some(),
             pick,
             limits,
         }
@@ -278,12 +282,13 @@ impl HostAlertsDialog {
             ui.radio_value(&mut self.pick, Pick::Own, "Limits of its own");
             ui.add_enabled_ui(self.pick == Pick::Own, |ui| {
                 ui.indent("own-limits", |ui| {
-                    limit_rows(ui, &mut self.limits, interval);
-                    ui.label(
-                        RichText::new("Its outages and switches are alerts as they are for other hosts.")
-                            .size(12.5)
-                            .color(p.text_muted),
-                    );
+                    limit_rows(ui, &mut self.limits, interval, self.port);
+                    let rest = if self.port {
+                        "Its outages are alerts as they are for other hosts."
+                    } else {
+                        "Its outages and switches are alerts as they are for other hosts."
+                    };
+                    ui.label(RichText::new(rest).size(12.5).color(p.text_muted));
                 });
             });
             ui.add_space(10.0);
@@ -314,10 +319,20 @@ fn note(ui: &mut Ui, p: &Palette, text: &str) {
     });
 }
 
-/// The rows for loss and round trips, and for how many pings they're judged over.
-fn limit_rows(ui: &mut Ui, limits: &mut LimitChoices, interval: Duration) {
+/// The rows for loss and round trips, and for how many pings they're judged over. For a
+/// port, those are failed checks and the time it takes to connect.
+fn limit_rows(ui: &mut Ui, limits: &mut LimitChoices, interval: Duration, port: bool) {
+    let (loss, slow, pings) = if port {
+        (
+            "Failed checks reach",
+            "Connecting takes longer on average than",
+            "checks",
+        )
+    } else {
+        ("Loss reaches", "Round trips average more than", "pings")
+    };
     ui.horizontal(|ui| {
-        ui.checkbox(&mut limits.loss, "Loss reaches");
+        ui.checkbox(&mut limits.loss, loss);
         let value = DragValue::new(&mut limits.loss_pct)
             .range(1.0..=100.0)
             .speed(0.5)
@@ -326,7 +341,7 @@ fn limit_rows(ui: &mut Ui, limits: &mut LimitChoices, interval: Duration) {
         ui.add_enabled(limits.loss, value).accessible_name("Loss limit");
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut limits.slow, "Round trips average more than");
+        ui.checkbox(&mut limits.slow, slow);
         let value = DragValue::new(&mut limits.slow_ms)
             .range(1.0..=10_000.0)
             .speed(5.0)
@@ -341,7 +356,7 @@ fn limit_rows(ui: &mut Ui, limits: &mut LimitChoices, interval: Duration) {
             ui.add(DragValue::new(&mut limits.pings).range(2..=3600))
                 .accessible_name("Pings judged");
             let span = format::duration(f64::from(limits.pings) * interval.as_secs_f64());
-            ui.label(format!("pings ({span} at the current interval)"));
+            ui.label(format!("{pings} ({span} at the current interval)"));
         });
     });
 }

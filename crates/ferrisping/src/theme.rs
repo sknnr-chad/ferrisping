@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Painter, Pos2, Shadow, Shape,
-    Stroke, TextStyle, Theme, ThemePreference, Visuals, pos2, vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Painter, Pos2, Rect, Shadow,
+    Shape, Stroke, TextStyle, Theme, ThemePreference, Vec2, Visuals, pos2, vec2,
 };
 use ferrisping_core::HostStatus;
 use serde::{Deserialize, Serialize};
@@ -311,6 +311,7 @@ pub fn status_color(p: &Palette, status: HostStatus) -> Color32 {
     match status {
         HostStatus::Up => p.good,
         HostStatus::Down => p.critical,
+        HostStatus::Refused => p.warning,
         HostStatus::ResolveFailed => p.serious,
         HostStatus::Resolving | HostStatus::Waiting => p.text_muted,
     }
@@ -343,7 +344,8 @@ pub fn paint_limit_icon(painter: &Painter, center: Pos2, size: f32, p: &Palette)
     painter.add(Shape::convex_polygon(points, p.warning, Stroke::NONE));
 }
 
-/// The shape-coded status mark: a dot for up, a down triangle for down, a warning
+/// The shape-coded status mark: a dot for up, a down triangle for down, a square for
+/// a port that refuses connections, a warning
 /// triangle for name lookup trouble and a ring while waiting. The shapes differ so
 /// state never depends on telling colors apart.
 pub fn paint_status_icon(painter: &Painter, center: Pos2, size: f32, status: HostStatus, p: &Palette) {
@@ -360,6 +362,10 @@ pub fn paint_status_icon(painter: &Painter, center: Pos2, size: f32, status: Hos
                 pos2(center.x, center.y + r * 0.95),
             ];
             painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        HostStatus::Refused => {
+            let square = Rect::from_center_size(center, Vec2::splat(size * 0.74));
+            painter.rect_filled(square, CornerRadius::ZERO, color);
         }
         HostStatus::ResolveFailed => {
             let points = vec![

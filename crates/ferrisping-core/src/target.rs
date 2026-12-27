@@ -1,5 +1,6 @@
 //! Parsing what the user types into the "add host" box.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Which address family to use when a name resolves to both.
@@ -12,11 +13,15 @@ pub enum Family {
     V6,
 }
 
-/// One host to monitor, as the user described it.
+/// One host to monitor, as the user described it: pinged, or one of its TCP ports
+/// checked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TargetSpec {
-    /// Host name or IP literal, without any `ipv4:`/`ipv6:` prefix.
+    /// Host name or IP literal, without any `ipv4:`/`ipv6:` prefix or port. An IPv6
+    /// address with a port has no brackets here.
     pub host: String,
+    /// The TCP port to check. Without one, the host is pinged.
+    pub port: Option<u16>,
     /// Optional friendly name shown instead of the host.
     pub label: Option<String>,
     pub family: Family,
@@ -26,20 +31,36 @@ impl TargetSpec {
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
+            port: None,
             label: None,
             family: Family::Any,
         }
     }
 
-    /// The label if there is one, otherwise the host.
-    pub fn display_name(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.host)
+    /// The label if there is one, otherwise the [target](Self::target).
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match &self.label {
+            Some(label) => Cow::Borrowed(label),
+            None => self.target(),
+        }
+    }
+
+    /// The host, with its port if that's what is checked: `esx01`, `esx01:443` or
+    /// `[2001:db8::1]:443`.
+    pub fn target(&self) -> Cow<'_, str> {
+        let host = &self.host;
+        match self.port {
+            None => Cow::Borrowed(host),
+            // A block that wasn't expanded keeps its port after the slash.
+            Some(port) if host.contains(':') && !host.contains('/') => Cow::Owned(format!("[{host}]:{port}")),
+            Some(port) => Cow::Owned(format!("{host}:{port}")),
+        }
     }
 
     /// Whether `other` watches the same thing: the same host in any case, over
-    /// the same address family. Labels don't count.
+    /// the same address family, and the same port if one is checked. Labels don't count.
     pub fn same_host(&self, other: &TargetSpec) -> bool {
-        self.host.eq_ignore_ascii_case(&other.host) && self.family == other.family
+        self.host.eq_ignore_ascii_case(&other.host) && self.family == other.family && self.port == other.port
     }
 
     /// The spec written back in the form the add box accepts.
@@ -49,9 +70,10 @@ impl TargetSpec {
             Family::V4 => "ipv4:",
             Family::V6 => "ipv6:",
         };
+        let target = self.target();
         match &self.label {
-            Some(label) => format!("{prefix}{} {label}", self.host),
-            None => format!("{prefix}{}", self.host),
+            Some(label) => format!("{prefix}{target} {label}"),
+            None => format!("{prefix}{target}"),
         }
     }
 
@@ -59,13 +81,15 @@ impl TargetSpec {
     /// takes the whole line as one host, so a label given later may have commas.
     pub fn from_input(input: &str) -> Option<TargetSpec> {
         let mut words = input.split_whitespace();
-        let (family, host) = strip_family(words.next()?);
-        if host.is_empty() {
+        let (family, target) = strip_family(words.next()?);
+        if target.is_empty() {
             return None;
         }
+        let (host, port) = split_port(target);
         let label = words.collect::<Vec<_>>().join(" ");
         Some(TargetSpec {
             host: host.to_string(),
+            port,
             label: (!label.is_empty()).then_some(label),
             family,
         })
@@ -82,6 +106,9 @@ const MAX_RANGE: usize = 256;
 /// out (`10.0.0.101-10.0.0.107`, as PingInfoView takes it) or by the last octet
 /// (`10.0.0.101-107`), or a block like `10.0.0.0/24`. Those become a host for
 /// each address, without the label.
+///
+/// A port at the end is checked instead of pinging the host: `esx01:443`,
+/// `[2001:db8::1]:443`, `10.0.0.101-107:3389` or `10.0.0.0/24:3389`.
 pub fn parse_targets(input: &str) -> Vec<TargetSpec> {
     let mut specs = Vec::new();
     for entry in entries(input) {
@@ -92,20 +119,23 @@ pub fn parse_targets(input: &str) -> Vec<TargetSpec> {
         let label = words.collect::<Vec<_>>().join(" ");
         let label = (!label.is_empty()).then_some(label);
 
-        let (family, host) = strip_family(host_word);
-        if host.is_empty() {
+        let (family, target) = strip_family(host_word);
+        if target.is_empty() {
             continue;
         }
+        let (host, port) = split_port(target);
         match expand(host) {
             Some(Ok(hosts)) => specs.extend(hosts.into_iter().map(|host| TargetSpec {
                 host,
+                port,
                 label: None,
                 family,
             })),
             // A range that can't be expanded is kept as typed, and its lane says why
-            // (see `range_problem`).
+            // (see `problem`).
             Some(Err(_)) | None => specs.push(TargetSpec {
                 host: host.to_string(),
+                port,
                 label,
                 family,
             }),
@@ -123,10 +153,47 @@ pub fn entries(input: &str) -> impl Iterator<Item = &str> {
         .filter(|entry| !entry.is_empty())
 }
 
-/// Why `host`, written as a range or a block, wasn't expanded: it's too big,
-/// backwards, or not one after all. None for anything else.
-pub(crate) fn range_problem(host: &str) -> Option<String> {
-    expand(host)?.err()
+/// What's wrong with `host` as it was typed: it's a range or a block that wasn't
+/// expanded, since it's too big, backwards, or not one after all, or what's after its
+/// colon isn't a port. None for anything else.
+pub(crate) fn problem(host: &str) -> Option<String> {
+    if let Some(expanded) = expand(host) {
+        return expanded.err();
+    }
+    port_part(host).map(|_| "A port is a number from 1 to 65535".to_string())
+}
+
+/// The host in `target`, and the port after it. A target without a port, or with
+/// something else in its place, comes back whole.
+fn split_port(target: &str) -> (&str, Option<u16>) {
+    let Some((host, port)) = port_part(target) else {
+        return (target, None);
+    };
+    // `parse` alone would take a "+" as well.
+    let digits = port.bytes().all(|b| b.is_ascii_digit());
+    match port.parse::<u16>() {
+        Ok(port) if digits && port != 0 => {
+            let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
+            (bare.unwrap_or(host), Some(port))
+        }
+        _ => (target, None),
+    }
+}
+
+/// `target` split at the colon where a port goes, if it has one: after a block's slash,
+/// after an IPv6 address's brackets, or after the only colon. An IPv6 address without
+/// brackets is all address, however it ends.
+fn port_part(target: &str) -> Option<(&str, &str)> {
+    let colon = if let Some(slash) = target.find('/') {
+        slash + target[slash..].find(':')?
+    } else if target.starts_with('[') {
+        let end = target.find(']')? + 1;
+        target[end..].starts_with(':').then_some(end)?
+    } else {
+        let colon = target.find(':')?;
+        (!target[colon + 1..].contains(':')).then_some(colon)?
+    };
+    (colon > 0).then(|| (&target[..colon], &target[colon + 1..]))
 }
 
 fn strip_family(word: &str) -> (Family, &str) {
@@ -249,7 +316,29 @@ mod tests {
             family: Family::V6,
             ..TargetSpec::new("esx01")
         };
-        for spec in [TargetSpec::new("10.0.0.5"), labeled, v6] {
+        let port = |host: &str| TargetSpec {
+            port: Some(443),
+            ..TargetSpec::new(host)
+        };
+        let labeled_port = TargetSpec {
+            label: Some("Intranet: the new one".into()),
+            ..port("10.0.0.5")
+        };
+        let hosts = [
+            TargetSpec::new("10.0.0.5"),
+            TargetSpec::new("2001:db8::443"),
+            labeled,
+            v6,
+        ];
+        // Blocks too big to expand are saved too, with their port.
+        let ports = [
+            port("esx01"),
+            port("2001:db8::1"),
+            port("10.0.0.0/16"),
+            port("2001:db8::/64"),
+            labeled_port,
+        ];
+        for spec in hosts.into_iter().chain(ports) {
             assert_eq!(TargetSpec::from_input(&spec.to_input()), Some(spec));
         }
         assert_eq!(TargetSpec::from_input("  "), None);
@@ -268,8 +357,8 @@ mod tests {
         let specs = parse_targets("edge-rtr.example.com, 10.0.0.9-3");
         let hosts: Vec<_> = specs.iter().map(|s| s.host.as_str()).collect();
         assert_eq!(hosts, ["edge-rtr.example.com", "10.0.0.9-3"]);
-        assert_eq!(range_problem("edge-rtr.example.com"), None);
-        assert_eq!(range_problem("10.0.0.9-3").as_deref(), Some("The range runs backwards"));
+        assert_eq!(problem("edge-rtr.example.com"), None);
+        assert_eq!(problem("10.0.0.9-3").as_deref(), Some("The range runs backwards"));
     }
 
     fn hosts(input: &str) -> Vec<String> {
@@ -332,7 +421,84 @@ mod tests {
             let specs = parse_targets(input);
             assert_eq!(specs.len(), 1, "{input}");
             assert_eq!(specs[0].host, input);
-            assert_eq!(range_problem(input).as_deref(), Some(problem), "{input}");
+            assert_eq!(super::problem(input).as_deref(), Some(problem), "{input}");
         }
+    }
+
+    /// Each target as it's shown, which has its port.
+    fn targets(input: &str) -> Vec<String> {
+        parse_targets(input).iter().map(|s| s.target().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_port_after_the_host_is_checked() {
+        let specs = parse_targets("esx01:443, 10.0.0.5:3389 Front desk, ipv6:esx01:22, [2001:db8::1]:443");
+        let parts: Vec<_> = specs.iter().map(|s| (s.host.as_str(), s.port)).collect();
+        assert_eq!(
+            parts,
+            [
+                ("esx01", Some(443)),
+                ("10.0.0.5", Some(3389)),
+                ("esx01", Some(22)),
+                ("2001:db8::1", Some(443))
+            ]
+        );
+        assert_eq!(specs[1].display_name(), "Front desk");
+        assert_eq!(specs[2].family, Family::V6);
+        assert_eq!(specs[3].display_name(), "[2001:db8::1]:443");
+    }
+
+    #[test]
+    fn an_ipv6_address_without_brackets_has_no_port() {
+        for input in ["2001:db8::1:443", "::1", "[::1]", "fe80::1%12"] {
+            let specs = parse_targets(input);
+            assert_eq!((specs[0].host.as_str(), specs[0].port), (input, None));
+            assert_eq!(problem(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn every_address_of_a_range_or_block_gets_the_port() {
+        assert_eq!(targets("10.0.0.1-2:3389"), ["10.0.0.1:3389", "10.0.0.2:3389"]);
+        assert_eq!(targets("10.0.0.1-10.0.0.2:22"), ["10.0.0.1:22", "10.0.0.2:22"]);
+        assert_eq!(targets("10.0.0.0/30:443"), ["10.0.0.1:443", "10.0.0.2:443"]);
+        assert_eq!(targets("10.0.0.0/24:443").len(), 254);
+        for input in ["2001:db8::/127:443", "[2001:db8::]/127:443"] {
+            assert_eq!(targets(input), ["[2001:db8::]:443", "[2001:db8::1]:443"]);
+        }
+    }
+
+    #[test]
+    fn what_isnt_a_port_stays_and_says_why() {
+        for input in [
+            "esx01:0",
+            "esx01:65536",
+            "esx01:https",
+            "esx01:",
+            "esx01:+80",
+            "[::1]:x",
+            "10.0.0.5:80-90",
+        ] {
+            let specs = parse_targets(input);
+            assert_eq!((specs[0].host.as_str(), specs[0].port), (input, None));
+            assert_eq!(
+                problem(input).as_deref(),
+                Some("A port is a number from 1 to 65535"),
+                "{input}"
+            );
+        }
+        // A block that's too big says so, port or not.
+        let specs = parse_targets("10.0.0.0/16:443");
+        assert_eq!((specs[0].host.as_str(), specs[0].port), ("10.0.0.0/16", Some(443)));
+        assert_eq!(specs[0].display_name(), "10.0.0.0/16:443");
+        assert!(problem(&specs[0].host).unwrap().starts_with("Too many addresses"));
+    }
+
+    #[test]
+    fn a_host_and_its_ports_are_told_apart() {
+        let specs = parse_targets("esx01, esx01:443, ESX01:443, esx01:22");
+        assert!(!specs[0].same_host(&specs[1]));
+        assert!(specs[1].same_host(&specs[2]));
+        assert!(!specs[1].same_host(&specs[3]));
     }
 }

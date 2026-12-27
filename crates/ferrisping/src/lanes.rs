@@ -32,6 +32,8 @@ const GRAPH_MIN_WIDTH: f32 = 170.0;
 /// Room between a lane's text and its graph, and right of the graph.
 const GRAPH_GAP: f32 = 16.0;
 const GRAPH_RIGHT: f32 = 10.0;
+/// What a port's lane calls its loss, which counts refused connections too.
+const FAILED: &str = "Failed";
 /// A lane's numbers, in the order they show, and the room each takes. A lane too
 /// narrow for all five leaves out Min first, then Max, whose peaks the graph shows,
 /// then Jitter. The name's tooltip has all five.
@@ -79,8 +81,6 @@ pub struct View {
     pub t0: f64,
     pub t1: f64,
     pub live: bool,
-    /// Current probe interval in seconds.
-    pub interval: f64,
     /// Show jitter: in a strip under each full lane's graph, and in the graphs' hover text.
     pub jitter: bool,
     /// The stretch of time picked on a host's graph for its routes, shaded there.
@@ -241,7 +241,7 @@ fn remove_silent(ui: &mut Ui, header: Rect, hosts: &[Host], p: &Palette, out: &m
         .add(button)
         .on_hover_text(
             "Stop watching the hosts that have never replied. A host that answered before and is \
-             down now stays.",
+             down now stays, and so does one that refused a connection.",
         )
         .clicked()
     {
@@ -296,7 +296,8 @@ fn lane(
     info(
         ui, info_rect, host, networks, &stats, style, view.now, hovered, clock, p, out,
     );
-    let plot = graph(ui, plot_rect, host, networks, style, view, clock, p, out);
+    let interval = state.interval_of(host).as_secs_f64();
+    let plot = graph(ui, plot_rect, host, networks, style, view, interval, clock, p, out);
     lane_menu(&response, state, index, out);
     if let Some(plot) = &plot {
         lane_menu(&plot.0, state, index, out);
@@ -352,7 +353,7 @@ fn info(
                     name.on_hover_ui(|ui| {
                         ui.label(full_name(host));
                         ui.add_space(4.0);
-                        numbers(ui, ("numbers-tooltip", host.id.0), stats, NUMBERS.len(), p);
+                        numbers(ui, ("numbers-tooltip", host.id.0), host, stats, NUMBERS.len(), p);
                     });
                 } else {
                     name.on_hover_text(full_name(host));
@@ -435,14 +436,14 @@ fn info(
         ui.add_space(5.0);
         ui.horizontal(|ui| {
             ui.add_space(NUMBERS_INDENT);
-            numbers(ui, ("stats", host.id.0, shown), stats, shown, p);
+            numbers(ui, ("stats", host.id.0, shown), host, stats, shown, p);
         });
     }
 }
 
 /// Average, best, worst, jitter and loss over the visible time range, or the
 /// `shown` of them that stay when there's no room for all five.
-fn numbers(ui: &mut Ui, id: impl egui::AsIdSalt, stats: &WindowStats, shown: usize, p: &Palette) {
+fn numbers(ui: &mut Ui, id: impl egui::AsIdSalt, host: &Host, stats: &WindowStats, shown: usize, p: &Palette) {
     let dash = || "—".to_string();
     let values = [
         stats.avg_ms.map(format::ms).unwrap_or_else(dash),
@@ -460,7 +461,11 @@ fn numbers(ui: &mut Ui, id: impl egui::AsIdSalt, stats: &WindowStats, shown: usi
         .spacing(vec2(NUMBER_GAP, 0.0))
         .show(ui, |ui| {
             for &i in &columns {
-                ui.label(RichText::new(NUMBERS[i]).size(11.5).color(p.text_muted));
+                let name = match NUMBERS[i] {
+                    "Loss" if host.spec.port.is_some() => FAILED,
+                    name => name,
+                };
+                ui.label(RichText::new(name).size(11.5).color(p.text_muted));
             }
             ui.end_row();
             for &i in &columns {
@@ -502,7 +507,7 @@ fn name_and_address(ui: &mut Ui, host: &Host, size: f32, p: &Palette) -> Respons
 }
 
 fn full_name(host: &Host) -> String {
-    let mut text = host.spec.host.clone();
+    let mut text = host.spec.target().into_owned();
     if let Some(label) = &host.spec.label {
         text = format!("{label}\n{text}");
     }
@@ -561,11 +566,14 @@ fn exit_label(ui: &mut Ui, host: &Host, exit: &Exit, networks: &Networks, now: f
 
 fn status_text(host: &Host, now: f64) -> String {
     let since = format::duration(now - host.status_since);
+    let port = host.spec.port.is_some();
     match host.status {
         HostStatus::Resolving => "Looking up address".into(),
         HostStatus::ResolveFailed => "Can't resolve".into(),
         HostStatus::Waiting => "Waiting for a reply".into(),
+        HostStatus::Up if port => format!("Open {since}"),
         HostStatus::Up => format!("Up {since}"),
+        HostStatus::Refused => format!("Refused {since}"),
         HostStatus::Down => format!("Down {since}"),
     }
 }
@@ -580,6 +588,7 @@ fn graph(
     networks: &Networks,
     style: LaneStyle,
     view: &View,
+    interval: f64,
     clock: &Clock,
     p: &'static Palette,
     out: &mut LanesOutput,
@@ -598,7 +607,6 @@ fn graph(
     };
     let mut plot_ui = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
     let history: &History = &host.history;
-    let interval = view.interval;
     let points_wide = (rect.width() - Y_AXIS_WIDTH).max(50.0);
     let secs_per_point = (view.t1 - view.t0) / points_wide as f64;
     let (live, t0, t1) = (view.live, view.t0, view.t1);
@@ -665,6 +673,7 @@ fn graph(
     let line_color = p.accent;
     let pick_fill = p.accent.gamma_multiply(0.14);
     let loss_fill = p.critical.gamma_multiply(0.32);
+    let refused_fill = p.warning.gamma_multiply(0.32);
     let marker = p.text_secondary;
     let response = plot.show(&mut plot_ui, move |pui| {
         if live {
@@ -743,8 +752,10 @@ fn graph(
                     .allow_hover(false),
             );
         }
-        for (start, end) in series.losses {
-            pui.span(Span::new("", start..=end).fill(loss_fill));
+        for (bands, fill) in [(series.losses, loss_fill), (series.refusals, refused_fill)] {
+            for (start, end) in bands {
+                pui.span(Span::new("", start..=end).fill(fill));
+            }
         }
         for (i, run) in series.runs.into_iter().enumerate() {
             if run.len() == 1 {
@@ -1002,6 +1013,7 @@ fn hover_text(
                 Some(format!("{}{jitter}\n{}", format::ms_unit(rtt_ms), clock.time(sample.t)))
             }
             Outcome::Lost(status) => Some(format!("No reply: {}\n{}", status.label(), clock.time(sample.t))),
+            Outcome::Refused => Some(format!("Connection refused\n{}", clock.time(sample.t))),
             Outcome::Pending => None,
         },
         None => Some(clock.time(t)),

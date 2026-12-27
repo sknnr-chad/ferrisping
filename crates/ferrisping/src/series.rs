@@ -1,5 +1,6 @@
 //! Turns a host's history into what a lane draws: decimated line runs, the
-//! jitter line, packet-loss bands, the latency scale and the time grid.
+//! jitter line, bands for lost probes and refused connections, the latency scale and
+//! the time grid.
 
 use std::collections::VecDeque;
 
@@ -125,8 +126,18 @@ pub struct Series {
     pub jitter: Vec<Vec<[f64; 2]>>,
     /// Time ranges where probes were lost.
     pub losses: Vec<(f64, f64)>,
+    /// Time ranges where a port refused connections.
+    pub refusals: Vec<(f64, f64)>,
     /// Highest round trip inside the range.
     pub max_ms: f32,
+}
+
+impl Series {
+    /// Probes failed from `start` to `end`, all of them refused or all of them lost.
+    fn add_band(&mut self, refused: bool, start: f64, end: f64) {
+        let bands = if refused { &mut self.refusals } else { &mut self.losses };
+        bands.push((start, end));
+    }
 }
 
 /// The lowest and highest reply inside one screen-point-wide bucket.
@@ -291,8 +302,9 @@ pub fn build(history: &History, t0: f64, t1: f64, buckets: usize, interval: f64,
     let mut bucket: Option<Bucket> = None;
     let mut jitter_line = jitter.then(|| JitterLine::new(bucket_secs, gap_limit));
     let mut last_t: Option<f64> = None;
-    let mut loss_start: Option<f64> = None;
-    let mut last_loss = 0.0;
+    // Where the band being drawn starts, and whether it's one of refused connections.
+    let mut band: Option<(f64, bool)> = None;
+    let mut last_failure = 0.0;
 
     // Reach one probe past each edge so lines continue off the visible range.
     let margin = interval.max(bucket_secs);
@@ -312,14 +324,18 @@ pub fn build(history: &History, t0: f64, t1: f64, buckets: usize, interval: f64,
         }
         match sample.outcome {
             Outcome::Pending => continue,
-            Outcome::Lost(_) => {
+            Outcome::Lost(_) | Outcome::Refused => {
                 end_run(&mut run, &mut bucket, &mut series.runs);
-                loss_start.get_or_insert(sample.t);
-                last_loss = sample.t;
+                let refused = sample.outcome == Outcome::Refused;
+                if let Some((start, other)) = band.take_if(|(_, other)| *other != refused) {
+                    series.add_band(other, start, sample.t);
+                }
+                band.get_or_insert((sample.t, refused));
+                last_failure = sample.t;
             }
             Outcome::Reply { rtt_ms } => {
-                if let Some(start) = loss_start.take() {
-                    series.losses.push((start, sample.t));
+                if let Some((start, refused)) = band.take() {
+                    series.add_band(refused, start, sample.t);
                 }
                 if last_t.is_some_and(|prev| sample.t - prev > gap_limit) {
                     end_run(&mut run, &mut bucket, &mut series.runs);
@@ -346,10 +362,11 @@ pub fn build(history: &History, t0: f64, t1: f64, buckets: usize, interval: f64,
     if let Some(line) = jitter_line {
         series.jitter = line.finish();
     }
-    if let Some(start) = loss_start {
-        series.losses.push((start, last_loss + interval));
+    if let Some((start, refused)) = band {
+        series.add_band(refused, start, last_failure + interval);
     }
-    series.losses = merge_losses(series.losses, bucket_secs * 1.5);
+    series.losses = merge_bands(series.losses, bucket_secs * 1.5);
+    series.refusals = merge_bands(series.refusals, bucket_secs * 1.5);
     series
 }
 
@@ -362,11 +379,11 @@ fn end_run(run: &mut Vec<[f64; 2]>, bucket: &mut Option<Bucket>, runs: &mut Vec<
     }
 }
 
-/// Join loss bands closer than `min_width`, and widen each to at least `min_width`
-/// so a single lost probe stays visible when zoomed out.
-fn merge_losses(losses: Vec<(f64, f64)>, min_width: f64) -> Vec<(f64, f64)> {
-    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(losses.len());
-    for (start, end) in losses {
+/// Join bands closer than `min_width`, and widen each to at least `min_width` so a
+/// single failed probe stays visible when zoomed out.
+fn merge_bands(bands: Vec<(f64, f64)>, min_width: f64) -> Vec<(f64, f64)> {
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(bands.len());
+    for (start, end) in bands {
         let end = end.max(start + min_width);
         match merged.last_mut() {
             Some(last) if start - last.1 < min_width => last.1 = last.1.max(end),
@@ -445,6 +462,29 @@ mod tests {
         let h = history(&[(1.0, Some(10.0)), (2.0, None)]);
         let s = build(&h, 0.0, 10.0, 1000, 1.0, false);
         assert_eq!(s.losses, vec![(2.0, 3.0)]);
+    }
+
+    #[test]
+    fn refused_connections_get_bands_of_their_own() {
+        let mut h = History::new();
+        let (open, silent) = (Outcome::Reply { rtt_ms: 1.0 }, Outcome::Lost(EchoStatus::TimedOut));
+        let restart = [
+            open,
+            Outcome::Refused,
+            silent,
+            silent,
+            Outcome::Refused,
+            open,
+            Outcome::Refused,
+        ];
+        for (i, outcome) in restart.into_iter().enumerate() {
+            let seq = h.push_pending(i as f64);
+            h.complete(seq, outcome);
+        }
+        let s = build(&h, 0.0, 10.0, 1000, 1.0, false);
+        assert_eq!(s.losses, vec![(2.0, 4.0)]);
+        assert_eq!(s.refusals, vec![(1.0, 2.0), (4.0, 5.0), (6.0, 7.0)]);
+        assert_eq!(s.runs.len(), 2);
     }
 
     #[test]
