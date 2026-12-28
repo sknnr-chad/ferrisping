@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FerrisPing: ping many hosts at once, on Windows</title>
-<meta name="description" content="FerrisPing is a free, open-source Windows app that pings several hosts at once, with live graphs on one time axis, logged outages and a continuous traceroute. One .exe, no admin rights, no telemetry.">
+<meta name="description" content="FerrisPing is a free, open-source Windows app that pings several hosts at once, with live graphs on one time axis, logged outages, TCP port checks and a continuous traceroute. One .exe, no admin rights, no telemetry.">
 <link rel="canonical" href="https://ferrisping.com/">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fcfcfb">
@@ -16,7 +16,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="FerrisPing">
 <meta property="og:title" content="FerrisPing: ping many hosts at once, on Windows">
-<meta property="og:description" content="Live graphs on one time axis, logged outages and a continuous traceroute. Free and open source; one .exe, no admin rights, no telemetry.">
+<meta property="og:description" content="Live graphs on one time axis, logged outages, TCP port checks and a continuous traceroute. Free and open source; one .exe, no admin rights, no telemetry.">
 <meta property="og:url" content="https://ferrisping.com/">
 <meta property="og:image" content="https://ferrisping.com/img/og.png">
 <meta property="og:image:width" content="1200">
@@ -44,7 +44,7 @@
     <div class="wrap">
       <p class="eyebrow">Free and open source, for Windows 10 and 11</p>
       <h1>See which host dropped out, and when.</h1>
-      <p class="lede">FerrisPing watches latency, packet loss, outages and route changes for several hosts at once. Each host gets a lane of its own, with live graphs on one shared time axis.</p>
+      <p class="lede">FerrisPing watches latency, packet loss, outages, route changes and TCP ports for several hosts at once. Each host gets a lane of its own, with live graphs on one shared time axis.</p>
       <div class="actions">
         <a class="button primary" href="https://github.com/sknnr-chad/ferrisping/releases/latest/download/ferrisping.exe">
           <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M10 3v10m-4.5-4.5L10 13l4.5-4.5M4 17h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -59,7 +59,7 @@
       <picture>
         <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="/img/lanes-dark-1180.webp 1180w, /img/lanes-dark-1770.webp 1770w" sizes="(min-width: 1152px) 1120px, calc(100vw - 2rem)">
         <source type="image/webp" srcset="/img/lanes-light-1180.webp 1180w, /img/lanes-light-1770.webp 1770w" sizes="(min-width: 1152px) 1120px, calc(100vw - 2rem)">
-        <img src="/img/lanes-light-1180.webp" width="1770" height="1200" fetchpriority="high" alt="FerrisPing watching six hosts during a rolling update: two have restarted and one is down">
+        <img src="/img/lanes-light-1180.webp" width="1770" height="1200" fetchpriority="high" alt="FerrisPing during a rolling update: two servers have restarted and one is down. One of them answered pings again two minutes before its port 443 accepted connections">
       </picture>
     </figure>
   </section>
@@ -71,7 +71,11 @@
       <ul class="features">
         <li>
           <h3>A lane per host</h3>
-          <p>The current round trip, average, minimum, maximum, jitter and loss, with a graph of the last minute up to the last 24 hours. Drag or zoom a graph to look back, and double-click it to go back to live.</p>
+          <p>The current round trip, average, minimum, maximum, jitter and loss, with a graph of the last minute up to the last 24 hours. Drag or zoom a graph to look back, and double-click it to go back to live. <strong>Show jitter under graphs</strong>, in More options (&#8943;), adds a strip for jitter under each graph.</p>
+        </li>
+        <li>
+          <h3>Port checks</h3>
+          <p>Add a port, like <code>server:443</code>, and a lane of its own shows whether it accepts connections and how long connecting takes. It tells a port that refuses (the host is there, the service isn't) from one that doesn't answer, so you can see a server come back before its service does.</p>
         </li>
         <li>
           <h3>Names of your own</h3>
@@ -79,15 +83,15 @@
         </li>
         <li>
           <h3>Outages logged</h3>
-          <p>A host that misses 3 replies in a row is marked down. The events list notes when it went down, when it came back and how long it was out.</p>
+          <p>A host that misses 3 replies in a row is marked down, and a port that refuses 3 connections in a row is marked refused. The events list notes when it went down, when it came back and how long it was out.</p>
         </li>
         <li>
           <h3>Alerts as Windows notifications</h3>
-          <p>When a host stops answering and answers again, when its traffic switches to another network, and when its loss or round trips cross limits you set, for every host or for one. They come from FerrisPing's tray icon, so nothing goes over the network.</p>
+          <p>When a host stops answering and answers again, when a port stops accepting connections and is open again, when a host's traffic switches to another network, and when its loss or round trips cross limits you set, for every host or for one. They come from FerrisPing's tray icon, so nothing goes over the network.</p>
         </li>
         <li>
           <h3>A tray icon</h3>
-          <p>Its tooltip says how many hosts are down, and its menu pauses pinging or quits. With <strong>Keep running in the tray when closed</strong> on, &#10005; hides the window and FerrisPing keeps pinging. Click the icon to bring the window back.</p>
+          <p>Its tooltip says how many hosts are down or refusing, and its menu pauses pinging or quits. With <strong>Keep running in the tray when closed</strong> on, &#10005; hides the window and FerrisPing keeps pinging. Click the icon to bring the window back.</p>
         </li>
         <li>
           <h3>Continuous traceroute</h3>
@@ -103,15 +107,11 @@
         </li>
         <li>
           <h3>Quick to fill</h3>
-          <p>Add names or addresses separated by commas, ranges like <code>10.0.0.1-20</code> or <code>10.0.0.1-10.0.0.20</code>, a subnet up to a /24 like <code>10.0.0.0/24</code> (without its network and broadcast addresses), IPv6 addresses, and a label after an address (<code>10.0.0.5 Office edge</code>). A list pasted with a host on each line adds every host, and the &#8964; beside the box opens a bigger box and the hosts you added or removed before, to add again with a click.</p>
+          <p>Add names or addresses separated by commas, ranges like <code>10.0.0.1-20</code> or <code>10.0.0.1-10.0.0.20</code>, a subnet up to a /24 like <code>10.0.0.0/24</code> (without its network and broadcast addresses), IPv6 addresses, and a label after an address (<code>10.0.0.5 Office edge</code>). A port goes at the end of any of them: <code>server:443</code>, <code>10.0.0.0/24:3389</code>, or <code>[2001:db8::10]:443</code> with brackets around an IPv6 address. A list pasted with a host on each line adds every host, and the &#8964; beside the box opens a bigger box and the hosts you added or removed before, to add again with a click.</p>
         </li>
         <li>
           <h3>Quick to clear out</h3>
-          <p>Once several hosts have never answered, as after adding a subnet, a button above the lanes removes them all. A host that answered before and is down now stays. Right-click a host to remove every host in its /24, or choose <strong>Remove all hosts</strong> in More options (&#8943;). For 10 seconds afterwards, <strong>Undo</strong> puts them back with their graphs.</p>
-        </li>
-        <li>
-          <h3>Jitter strips</h3>
-          <p>Turn on <strong>Show jitter under graphs</strong>, in More options (&#8943;), for a strip under each graph with jitter: how much the round trip changes from one reply to the next, on a scale of its own. With many hosts, lanes are too short for it, and hovering a graph shows jitter instead.</p>
+          <p>Once several hosts have never answered, as after adding a subnet, a button above the lanes removes them all. A host that answered before and is down now stays, and so does one that refused a connection. Right-click a host to remove every host in its /24, or choose <strong>Remove all hosts</strong> in More options (&#8943;). For 10 seconds afterwards, <strong>Undo</strong> puts them back with their graphs.</p>
         </li>
         <li>
           <h3>No admin rights, no installer</h3>
@@ -157,6 +157,14 @@
           <dt>Round trips under a millisecond are estimates.</dt>
           <dd>Windows reports whole milliseconds, so FerrisPing times each probe itself and takes off the measured timer overhead.</dd>
         </div>
+        <div>
+          <dt>&ldquo;Refused&rdquo; and &ldquo;Down&rdquo; mean different things for a port.</dt>
+          <dd>Refused means the host, or a firewall in front of it, answered that nothing accepts connections there. Down means no answer came at all: the host is off, or a firewall drops the attempt without a word. Both count under <strong>Failed</strong>, which a port's lane shows instead of loss.</dd>
+        </div>
+        <div>
+          <dt>Connect times aren't quite round trips.</dt>
+          <dd>They include the time Windows takes to open a connection, usually a few tenths of a millisecond. Each check makes one attempt, so a single lost packet is a failed check.</dd>
+        </div>
       </dl>
     </div>
   </section>
@@ -167,7 +175,8 @@
         <h2>What FerrisPing sends over the network</h2>
         <ul class="sends">
           <li>Pings (ICMP echo requests) to each host you add, at the interval you pick: every second unless you change it.</li>
-          <li>For each host, a short traceroute every 30 seconds, up to 12 hops, to find the first public network on its way and keep a day of its routes. A host that's down gets one every 2 minutes instead, and only if it answered before.</li>
+          <li>For each port you add, like <code>server:443</code>, a TCP connection to that port, opened and closed again without sending any data: at the interval you pick, but at most every 2 seconds. Ports that have never answered take turns, 20 a second between them. Only ports you add are checked, and their hosts aren't pinged unless you add them without the port too. The service may log each check, some services block an address that connects often without logging in, and security software may take a whole subnet with a port for a port scan.</li>
+          <li>For each host you ping, a short traceroute every 30 seconds, up to 12 hops, to find the first public network on its way and keep a day of its routes. A host that's down gets one every 2 minutes instead, and only if it answered before.</li>
           <li>While a route is open, a traceroute to that host every second.</li>
           <li>DNS lookups through your usual DNS server:
             <ul>
@@ -178,7 +187,7 @@
           </li>
         </ul>
         <p class="nothing-else">Nothing else: no telemetry, no update checks, no accounts.</p>
-        <p>Pausing stops the pings and traceroutes.</p>
+        <p>Pausing stops the pings, port checks and traceroutes.</p>
         <p><strong>Check routes and look up networks</strong>, under More options (&#8943;) at the top right, turns off those short traceroutes and the Team Cymru lookups. Lanes then don't name the network their traffic leaves through, switches aren't logged, routes aren't kept, and an open route says &ldquo;Lookups off&rdquo; instead of naming its routers' networks. Router names are still looked up. The setting is on unless you turn it off.</p>
         <p>The first time FerrisPing starts, it shows a summary of this list with the same choice, and doesn't check routes or look up networks until you've answered with OK. A one-off session started from the command line doesn't show the summary: until it has been answered, a session leaves the setting off unless you turn it on there.</p>
       </div>
@@ -198,7 +207,7 @@
       <p>Like any program with a tray icon, FerrisPing then shows up in Windows' own lists of tray icons (Settings &rsaquo; Personalization &rsaquo; Taskbar) and of programs that send notifications (Settings &rsaquo; System &rsaquo; Notifications, where you can turn its notifications off). Windows keeps those lists itself; FerrisPing doesn't write to the registry.</p>
       <h3>Command line</h3>
       <pre><code>ferrisping <span class="nw">[hosts...]</span> <span class="nw">[--interval 0.5]</span> <span class="nw">[--window 15m]</span> <span class="nw">[--theme dark|light|system]</span> <span class="nw">[--route &lt;host&gt;]</span></code></pre>
-      <p>Hosts given on the command line start a one-off session that isn't saved. <code>--route &lt;host&gt;</code> also opens that host's route. A session runs on its own, while starting FerrisPing again without hosts opens the copy that's already running, even from the tray.</p>
+      <p>Hosts given on the command line start a one-off session that isn't saved. They can have ports, like <code>server:443</code>. <code>--route &lt;host&gt;</code> also opens that host's route. A session runs on its own, while starting FerrisPing again without hosts opens the copy that's already running, even from the tray.</p>
       <p>To build it yourself, see <a href="https://github.com/sknnr-chad/ferrisping#building-from-source">Building from source</a>.</p>
     </div>
   </section>
@@ -218,7 +227,7 @@
   <section id="next" class="section alt">
     <div class="wrap narrow">
       <h2>What's next</h2>
-      <p>FerrisPing is new. Windows comes first, and macOS and Linux are next. After that: email alerts, saved host groups and TCP port checks. There are no dates.</p>
+      <p>FerrisPing is new. Windows comes first, and macOS and Linux are next. After that: email alerts and saved host groups. There are no dates.</p>
       <p>Found a bug, or have an idea? <a href="https://github.com/sknnr-chad/ferrisping/issues">Open an issue on GitHub</a>. Pull requests are welcome too. FerrisPing is a small project looked after in spare time, so answers may take a while.</p>
     </div>
   </section>

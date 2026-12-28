@@ -2920,34 +2920,43 @@ impl Jitter {
 
 /// Gives `host` its address and a made-up probe a second for the last `secs`
 /// seconds, lost while `down` says it was down.
-fn make_up_samples(host: &mut Host, now: f64, secs: u32, mut jitter: Jitter, down: impl Fn(f64) -> bool) {
+fn make_up_samples(host: &mut Host, now: f64, secs: u32, jitter: Jitter, down: impl Fn(f64) -> bool) {
+    make_up_probes(host, now, secs, jitter, |t| {
+        down(t).then_some(Outcome::Lost(EchoStatus::TimedOut))
+    });
+}
+
+/// Like [`make_up_samples`], but `failure` says how a probe failed, if it did. A port is
+/// checked every 2 seconds.
+fn make_up_probes(host: &mut Host, now: f64, secs: u32, mut jitter: Jitter, failure: impl Fn(f64) -> Option<Outcome>) {
     host.addr = host.spec.host.parse().ok();
-    for ago in (0..secs).rev() {
+    let every = if host.spec.port.is_some() { 2 } else { 1 };
+    for ago in (0..secs).rev().step_by(every) {
         let t = now - f64::from(ago) - 0.5;
         let seq = host.history.push_pending(t);
-        let outcome = if down(t) {
-            Outcome::Lost(EchoStatus::TimedOut)
-        } else {
-            Outcome::Reply {
-                rtt_ms: jitter.next_ms(),
-            }
-        };
+        let outcome = failure(t).unwrap_or_else(|| Outcome::Reply {
+            rtt_ms: jitter.next_ms(),
+        });
         host.history.complete(seq, outcome);
     }
     host.version += 1;
 }
 
-/// Six lanes in the middle of a rolling update: esxi-01 and esxi-02 have restarted,
-/// and esxi-03 is restarting now.
+/// Six lanes in the middle of a rolling update: esxi-01 and esxi-02 have restarted, and
+/// esxi-03 is restarting now. esxi-02 answered pings a while before its port 443 did.
 fn rolling_update(harness: &Harness<'_, FerrisPingApp>) {
+    // Seconds ago that esxi-02 went away, answered pings again, and had port 443 open.
+    const AWAY: f64 = 545.0;
+    const BACK: f64 = 295.0;
+    const OPEN: f64 = 180.0;
     // Each host's round trip and how much it varies, and when it went down and came
     // back up, in seconds ago.
     let hosts = [
         ("10.0.10.5 vcenter", 0.7, 0.3, None),
         ("10.0.10.11 esxi-01", 0.4, 0.2, Some((840.0, Some(610.0)))),
-        ("10.0.10.12 esxi-02", 0.4, 0.2, Some((545.0, Some(295.0)))),
+        ("10.0.10.12 esxi-02", 0.4, 0.2, Some((AWAY, Some(BACK)))),
+        ("10.0.10.12:443 esxi-02 HTTPS", 0.8, 0.3, Some((AWAY, Some(OPEN)))),
         ("10.0.10.13 esxi-03", 0.5, 0.2, Some((75.0, None))),
-        ("10.0.10.14 esxi-04", 0.4, 0.2, None),
         ("1.1.1.1 Cloudflare DNS", 13.0, 1.5, None),
     ];
     let monitor = &harness.state().monitor;
@@ -2958,34 +2967,36 @@ fn rolling_update(harness: &Harness<'_, FerrisPingApp>) {
     monitor.edit_for_test(|state| {
         let mut events = Vec::new();
         for (i, (host, &(_, base_ms, spread_ms, restart))) in state.hosts.iter_mut().zip(&hosts).enumerate() {
-            let down = |t: f64| {
-                restart.is_some_and(|(went, back): (f64, Option<f64>)| {
-                    t >= now - went && back.is_none_or(|back| t < now - back)
+            let is_port = host.spec.port.is_some();
+            let failure = |t: f64| {
+                let (went, back): (f64, Option<f64>) = restart?;
+                let out = t >= now - went && back.is_none_or(|back| t < now - back);
+                out.then_some(if is_port && t >= now - BACK {
+                    Outcome::Refused
+                } else {
+                    Outcome::Lost(EchoStatus::TimedOut)
                 })
             };
-            make_up_samples(host, now, 15 * 60, Jitter::new(i as u64 + 1, base_ms, spread_ms), down);
+            make_up_probes(
+                host,
+                now,
+                15 * 60,
+                Jitter::new(i as u64 + 1, base_ms, spread_ms),
+                failure,
+            );
             (host.status, host.status_since) = match restart {
                 None => (HostStatus::Up, now - 6.0 * 3600.0),
                 Some((went, None)) => (HostStatus::Down, now - went),
                 Some((_, Some(back))) => (HostStatus::Up, now - back),
             };
             if let Some((went, back)) = restart {
-                let event = |at: f64, kind: EventKind| Event {
-                    at,
-                    host: host.id,
-                    host_name: host.name().to_string(),
-                    host_address: host.address(),
-                    port: host.spec.port,
-                    kind,
-                };
-                events.push(event(now - went, EventKind::Down));
+                events.push(host.event(now - went, EventKind::Down));
+                if is_port {
+                    events.push(host.event(now - BACK, EventKind::OutageChanged { refused: true }));
+                }
                 if let Some(back) = back {
-                    events.push(event(
-                        now - back,
-                        EventKind::Up {
-                            outage_secs: went - back,
-                        },
-                    ));
+                    let outage_secs = went - back;
+                    events.push(host.event(now - back, EventKind::Up { outage_secs }));
                 }
             }
         }

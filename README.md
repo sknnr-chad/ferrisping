@@ -4,7 +4,7 @@ Watch latency, packet loss, outages, route changes and TCP ports for several hos
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ferrisping-dark.png">
-  <img src="docs/screenshots/ferrisping-light.png" alt="FerrisPing watching six hosts during a rolling update: two have restarted and one is down">
+  <img src="docs/screenshots/ferrisping-light.png" alt="FerrisPing during a rolling update: two servers have restarted and one is down. One of them answered pings again two minutes before its port 443 accepted connections">
 </picture>
 
 Add the hosts you care about, and FerrisPing pings each one in a lane of its own, with live graphs on one shared
